@@ -404,9 +404,9 @@ class CaptionEngine(private val context: Context) {
             }
 
             val blockMs = count * 1000 / SAMPLE_RATE
-            val rms = rms(mono, count)
+            val level = energy(mono, count)
             val threshold = max(MIN_RMS, noiseFloor * NOISE_FACTOR)
-            val voiced = rms > threshold
+            val voiced = level > threshold
             val block = pcmBytes(mono, count)
 
             if (voiced) {
@@ -427,7 +427,7 @@ class CaptionEngine(private val context: Context) {
                 voicedMs += blockMs
                 silenceMs = 0
             } else {
-                noiseFloor = noiseFloor * 0.95 + rms * 0.05
+                noiseFloor = noiseFloor * 0.95 + level * 0.05
                 if (inSpeech) {
                     chunk.write(block)
                     chunkMs += blockMs
@@ -510,7 +510,7 @@ class CaptionEngine(private val context: Context) {
         return if (withPartial.size > MAX_LINES) withPartial.takeLast(MAX_LINES) else withPartial
     }
 
-    private fun rms(samples: ShortArray, count: Int): Double {
+    private fun energy(samples: ShortArray, count: Int): Double {
         if (count <= 0) return 0.0
         var sum = 0.0
         for (i in 0 until count) {
