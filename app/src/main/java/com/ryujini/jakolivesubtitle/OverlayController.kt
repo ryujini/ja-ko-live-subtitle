@@ -15,14 +15,17 @@ import android.widget.ImageButton
 import android.widget.TextView
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
  * One floating panel over other apps: a compact ▶ / ⏸ / ✕ pill with a tiny status label,
- * attached right above the translucent subtitle box (up to three Korean lines).
+ * attached right above the translucent subtitle box (three Korean lines).
  *
- * The whole panel can be dragged by touch anywhere except that a tap on a button still
- * performs its action (a touch only becomes a drag once it moves past the touch slop).
+ * The window has a fixed, comfortable width — min(screen * 0.88, 360dp) — so the control
+ * bar and the subtitle box are exactly the same width and line up cleanly. The whole panel
+ * can be dragged by touch anywhere except that a tap on a button still performs its action
+ * (a touch only becomes a drag once it moves past the touch slop).
  */
 class OverlayController(
     private val context: Context,
@@ -38,6 +41,7 @@ class OverlayController(
 
     private var panel: View? = null
     private var params: WindowManager.LayoutParams? = null
+    private var panelWidth = 0
     private var subtitleText: TextView? = null
     private var statusText: TextView? = null
     private var playButton: ImageButton? = null
@@ -68,6 +72,7 @@ class OverlayController(
 
     fun hide() {
         visible = false
+        panelWidth = 0
         main.post {
             panel?.let { view ->
                 try {
@@ -122,13 +127,21 @@ class OverlayController(
         subtitleText?.text = pendingLines.joinToString("\n")
     }
 
+    /** Fixed panel width: almost the whole screen, but never wider than 360dp. */
+    private fun preferredWidth(metrics: android.util.DisplayMetrics): Int {
+        val byScreen = (metrics.widthPixels * PANEL_SCREEN_FRACTION).roundToInt()
+        val byDp = (PANEL_MAX_DP * metrics.density).roundToInt()
+        return min(byScreen, byDp)
+    }
+
     private fun addPanel() {
         val inflater = LayoutInflater.from(context)
         val view = inflater.inflate(R.layout.overlay_panel, null)
         val metrics = context.resources.displayMetrics
+        panelWidth = preferredWidth(metrics)
 
         val layoutParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            panelWidth,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -146,9 +159,6 @@ class OverlayController(
         val play = view.findViewById<ImageButton>(R.id.btnPlay)
         val pause = view.findViewById<ImageButton>(R.id.btnPause)
         val exit = view.findViewById<ImageButton>(R.id.btnExit)
-
-        text.maxWidth = (metrics.widthPixels * 0.9f).toInt()
-        status.maxWidth = (metrics.widthPixels * 0.6f).toInt()
 
         play.setOnTouchListener(DragTouch(layoutParams, view) { onPlay() })
         pause.setOnTouchListener(DragTouch(layoutParams, view) { onPause() })
@@ -176,7 +186,7 @@ class OverlayController(
 
     private fun placeInitial(layoutParams: WindowManager.LayoutParams, view: View) {
         val metrics = context.resources.displayMetrics
-        val width = if (view.width > 0) view.width else view.measuredWidth
+        val width = if (layoutParams.width > 0) layoutParams.width else panelWidth
         val height = if (view.height > 0) view.height else view.measuredHeight
         val maxX = max(0, metrics.widthPixels - width)
         val maxY = max(0, metrics.heightPixels - height)
@@ -264,4 +274,10 @@ class OverlayController(
 
     private fun dp(value: Int): Int =
         (value * context.resources.displayMetrics.density).roundToInt()
+
+    companion object {
+        /** Panel takes 88% of the screen width, but no more than 360dp. */
+        private const val PANEL_SCREEN_FRACTION = 0.88f
+        private const val PANEL_MAX_DP = 360f
+    }
 }

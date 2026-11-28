@@ -5,18 +5,21 @@ import android.content.Context
 /**
  * Small SharedPreferences store: which engine to use, the API key for it and where the
  * floating subtitle panel was last left.
+ *
+ * The default engine is the key-free offline one — the user is never asked for an API key
+ * unless they open the optional "advanced" settings themselves.
  */
 object Prefs {
 
     enum class Mode(val id: String, val label: String) {
+        OFFLINE("offline", "오프라인"),
         GEMINI("gemini", "Gemini AI"),
-        OPENAI("openai", "OpenAI"),
-        OFFLINE("offline", "오프라인");
+        OPENAI("openai", "OpenAI");
 
         val isAi: Boolean get() = this != OFFLINE
 
         companion object {
-            fun from(id: String?): Mode = entries.firstOrNull { it.id == id } ?: GEMINI
+            fun from(id: String?): Mode = entries.firstOrNull { it.id == id } ?: OFFLINE
         }
     }
 
@@ -26,7 +29,7 @@ object Prefs {
         context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
     fun mode(context: Context): Mode =
-        Mode.from(sp(context).getString("mode", Mode.GEMINI.id))
+        Mode.from(sp(context).getString("mode", Mode.OFFLINE.id))
 
     fun setMode(context: Context, mode: Mode) {
         sp(context).edit().putString("mode", mode.id).apply()

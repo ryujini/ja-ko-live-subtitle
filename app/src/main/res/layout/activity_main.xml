@@ -27,110 +27,23 @@
             android:textSize="14sp"
             android:lineSpacingExtra="3dp" />
 
-        <!-- 번역 엔진 -->
+        <!-- 지금 쓰는 엔진 (기본: 키가 필요 없는 오프라인) -->
         <TextView
+            android:id="@+id/engineSummary"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="24dp"
-            android:text="번역 엔진"
-            android:textColor="@color/ink"
-            android:textSize="16sp"
-            android:textStyle="bold" />
-
-        <RadioGroup
-            android:id="@+id/engineGroup"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:orientation="vertical">
-
-            <RadioButton
-                android:id="@+id/radioGemini"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:paddingTop="8dp"
-                android:paddingBottom="8dp"
-                android:text="Gemini AI (추천 · 무료 API 키 가능)"
-                android:textColor="@color/ink"
-                android:textSize="15sp" />
-
-            <RadioButton
-                android:id="@+id/radioOpenai"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:paddingTop="8dp"
-                android:paddingBottom="8dp"
-                android:text="OpenAI (Whisper + GPT)"
-                android:textColor="@color/ink"
-                android:textSize="15sp" />
-
-            <RadioButton
-                android:id="@+id/radioOffline"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:paddingTop="8dp"
-                android:paddingBottom="8dp"
-                android:text="무료 오프라인 (Vosk + ML Kit)"
-                android:textColor="@color/ink"
-                android:textSize="15sp" />
-
-        </RadioGroup>
-
-        <LinearLayout
-            android:id="@+id/keyRow"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
-
-            <EditText
-                android:id="@+id/apiKeyInput"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:hint="API 키 붙여넣기"
-                android:importantForAutofill="no"
-                android:inputType="textPassword"
-                android:maxLines="1"
-                android:textColor="@color/ink"
-                android:textColorHint="@color/muted"
-                android:textSize="14sp" />
-
-            <Button
-                android:id="@+id/toggleKey"
-                style="?attr/borderlessButtonStyle"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:minWidth="56dp"
-                android:text="보기"
-                android:textColor="@color/accent"
-                android:textSize="13sp" />
-
-        </LinearLayout>
-
-        <TextView
-            android:id="@+id/keyState"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:textColor="@color/warn"
-            android:textSize="12sp" />
-
-        <TextView
-            android:id="@+id/keyHint"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
+            android:layout_marginTop="20dp"
             android:background="?attr/selectableItemBackground"
             android:lineSpacingExtra="3dp"
-            android:textColor="@color/muted"
-            android:textSize="12sp" />
+            android:textColor="@color/ink"
+            android:textSize="15sp"
+            android:textStyle="bold" />
 
         <TextView
             android:id="@+id/modelInfo"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
+            android:layout_marginTop="6dp"
             android:lineSpacingExtra="3dp"
             android:textColor="@color/muted"
             android:textSize="12sp" />
@@ -139,7 +52,7 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="24dp"
+            android:layout_marginTop="22dp"
             android:text="준비 사항"
             android:textColor="@color/ink"
             android:textSize="16sp"
@@ -170,7 +83,7 @@
             android:id="@+id/startButton"
             android:layout_width="match_parent"
             android:layout_height="56dp"
-            android:layout_marginTop="24dp"
+            android:layout_marginTop="22dp"
             android:backgroundTint="@color/accent"
             android:text="자막 시작"
             android:textColor="#FFFFFFFF"
@@ -182,14 +95,133 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
+            android:lineSpacingExtra="3dp"
             android:textColor="@color/ink"
-            android:textSize="14sp"
-            android:lineSpacingExtra="3dp" />
+            android:textSize="14sp" />
+
+        <!-- 고급 설정: 접혀 있는 선택 사항. 눌러야만 열립니다. -->
+        <TextView
+            android:id="@+id/advancedToggle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="26dp"
+            android:background="?attr/selectableItemBackground"
+            android:paddingTop="10dp"
+            android:paddingBottom="10dp"
+            android:text="고급 설정 (선택: 개인 AI 키) ▸"
+            android:textColor="@color/accent"
+            android:textSize="14sp" />
+
+        <LinearLayout
+            android:id="@+id/advancedSection"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:lineSpacingExtra="3dp"
+                android:text="기본 오프라인 엔진은 API 키 없이 폰 안에서 동작합니다. 아래에서 Gemini나 OpenAI를 고르면 클라우드 AI가 번역하며, 그때는 본인 API 키가 필요합니다. 고르지 않으면 키를 묻지 않습니다."
+                android:textColor="@color/muted"
+                android:textSize="12sp" />
+
+            <RadioGroup
+                android:id="@+id/engineGroup"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="vertical">
+
+                <RadioButton
+                    android:id="@+id/radioOffline"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingTop="8dp"
+                    android:paddingBottom="8dp"
+                    android:text="무료 오프라인 (API 키 없음 · 기본)"
+                    android:textColor="@color/ink"
+                    android:textSize="15sp" />
+
+                <RadioButton
+                    android:id="@+id/radioGemini"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingTop="8dp"
+                    android:paddingBottom="8dp"
+                    android:text="Gemini AI (개인 API 키)"
+                    android:textColor="@color/ink"
+                    android:textSize="15sp" />
+
+                <RadioButton
+                    android:id="@+id/radioOpenai"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingTop="8dp"
+                    android:paddingBottom="8dp"
+                    android:text="OpenAI (Whisper + GPT · 개인 API 키)"
+                    android:textColor="@color/ink"
+                    android:textSize="15sp" />
+
+            </RadioGroup>
+
+            <LinearLayout
+                android:id="@+id/keyRow"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <EditText
+                    android:id="@+id/apiKeyInput"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:hint="API 키 붙여넣기"
+                    android:importantForAutofill="no"
+                    android:inputType="textPassword"
+                    android:maxLines="1"
+                    android:textColor="@color/ink"
+                    android:textColorHint="@color/muted"
+                    android:textSize="14sp" />
+
+                <Button
+                    android:id="@+id/toggleKey"
+                    style="?attr/borderlessButtonStyle"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:minWidth="56dp"
+                    android:text="보기"
+                    android:textColor="@color/accent"
+                    android:textSize="13sp" />
+
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/keyState"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textColor="@color/warn"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/keyHint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:background="?attr/selectableItemBackground"
+                android:lineSpacingExtra="3dp"
+                android:textColor="@color/muted"
+                android:textSize="12sp" />
+
+        </LinearLayout>
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="28dp"
+            android:layout_marginTop="22dp"
             android:text="사용 방법\n1. 일본어 영상이나 음악을 재생합니다.\n2. 자막 상자 위에 붙은 ▶ 시작, ⏸ 일시정지, ✕ 종료를 누릅니다.\n3. 자막 상자를 손가락으로 끌면 위치를 옮길 수 있습니다.\n4. 한국어 자막이 3줄까지 표시됩니다."
             android:textColor="@color/muted"
             android:textSize="13sp"

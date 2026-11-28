@@ -199,7 +199,7 @@ Rules:
                 readTimeout = 40_000
                 doOutput = true
                 setRequestProperty("Content-Type", contentType)
-                setRequestProperty("User-Agent", "JaKoLiveSubtitle/1.1")
+                setRequestProperty("User-Agent", "JaKoLiveSubtitle/1.2")
                 for ((key, value) in headers) setRequestProperty(key, value)
             }
             conn.outputStream.use { it.write(body) }

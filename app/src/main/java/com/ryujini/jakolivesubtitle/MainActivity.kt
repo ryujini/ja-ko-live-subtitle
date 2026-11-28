@@ -31,6 +31,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var micRow: TextView
     private lateinit var statusText: TextView
     private lateinit var modelInfo: TextView
+    private lateinit var engineSummary: TextView
+    private lateinit var advancedToggle: TextView
+    private lateinit var advancedSection: View
     private lateinit var engineGroup: RadioGroup
     private lateinit var keyRow: View
     private lateinit var apiKeyInput: EditText
@@ -38,8 +41,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var keyHint: TextView
     private lateinit var keyState: TextView
 
-    private var currentMode: Prefs.Mode = Prefs.Mode.GEMINI
+    private var currentMode: Prefs.Mode = Prefs.Mode.OFFLINE
     private var keyVisible = false
+    private var advancedOpen = false
     private var waitingForOverlayPermission = false
 
     private val captureLauncher =
@@ -80,6 +84,9 @@ class MainActivity : AppCompatActivity() {
         micRow = findViewById(R.id.micRow)
         statusText = findViewById(R.id.statusText)
         modelInfo = findViewById(R.id.modelInfo)
+        engineSummary = findViewById(R.id.engineSummary)
+        advancedToggle = findViewById(R.id.advancedToggle)
+        advancedSection = findViewById(R.id.advancedSection)
         engineGroup = findViewById(R.id.engineGroup)
         keyRow = findViewById(R.id.keyRow)
         apiKeyInput = findViewById(R.id.apiKeyInput)
@@ -89,6 +96,8 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.startButton).setOnClickListener { beginStart() }
         overlayRow.setOnClickListener { openOverlaySettings() }
+        engineSummary.setOnClickListener { setAdvancedOpen(!advancedOpen) }
+        advancedToggle.setOnClickListener { setAdvancedOpen(!advancedOpen) }
 
         setUpEngineSettings()
 
@@ -110,6 +119,8 @@ class MainActivity : AppCompatActivity() {
     private fun setUpEngineSettings() {
         currentMode = Prefs.mode(this)
         engineGroup.check(radioIdFor(currentMode))
+        // The optional AI section stays folded unless the user already chose an AI engine.
+        setAdvancedOpen(currentMode.isAi, fromUser = false)
 
         apiKeyInput.setText(Prefs.apiKey(this, currentMode))
         apiKeyInput.doAfterTextChanged { text ->
@@ -126,9 +137,9 @@ class MainActivity : AppCompatActivity() {
 
         engineGroup.setOnCheckedChangeListener { _, checkedId ->
             val selected = when (checkedId) {
+                R.id.radioGemini -> Prefs.Mode.GEMINI
                 R.id.radioOpenai -> Prefs.Mode.OPENAI
-                R.id.radioOffline -> Prefs.Mode.OFFLINE
-                else -> Prefs.Mode.GEMINI
+                else -> Prefs.Mode.OFFLINE
             }
             if (selected == currentMode) return@setOnCheckedChangeListener
             currentMode = selected
@@ -143,6 +154,19 @@ class MainActivity : AppCompatActivity() {
 
         applyKeyVisibility()
         refreshEngineUi()
+    }
+
+    private fun setAdvancedOpen(open: Boolean, fromUser: Boolean = true) {
+        advancedOpen = open
+        advancedSection.visibility = if (open) View.VISIBLE else View.GONE
+        advancedToggle.text = if (open) {
+            "고급 설정 (선택: 개인 AI 키) ▾"
+        } else {
+            "고급 설정 (선택: 개인 AI 키) ▸"
+        }
+        if (fromUser && open) {
+            apiKeyInput.clearFocus()
+        }
     }
 
     private fun radioIdFor(mode: Prefs.Mode): Int = when (mode) {
@@ -168,6 +192,12 @@ class MainActivity : AppCompatActivity() {
         keyHint.visibility = if (ai) View.VISIBLE else View.GONE
         keyState.visibility = if (ai) View.VISIBLE else View.GONE
 
+        engineSummary.text = when (currentMode) {
+            Prefs.Mode.OFFLINE -> "지금 엔진: 무료 오프라인 · Sherpa-ONNX SenseVoice (API 키 필요 없음)"
+            Prefs.Mode.GEMINI -> "지금 엔진: Gemini AI (내 API 키 사용)"
+            Prefs.Mode.OPENAI -> "지금 엔진: OpenAI (내 API 키 사용)"
+        }
+
         keyHint.text = when (currentMode) {
             Prefs.Mode.GEMINI ->
                 "Gemini 키는 Google AI Studio(aistudio.google.com)에서 무료로 받을 수 있습니다. 여기를 누르면 열립니다. 키는 이 폰에만 저장됩니다."
@@ -177,9 +207,15 @@ class MainActivity : AppCompatActivity() {
         }
 
         modelInfo.text = if (ai) {
-            "AI 모드: 일본어 인식 모델(48MB)을 받지 않습니다. 소리를 2~4초 단위로 잘라 AI에 보내 번역하므로 인터넷과 API 키가 필요합니다."
+            "AI 모드: 일본어 인식 모델을 받지 않습니다. 소리를 2~4초 단위로 잘라 AI에 보내 번역하므로 인터넷과 API 키가 필요합니다. (오프라인 엔진으로 돌아가려면 위에서 '무료 오프라인'을 고르세요.)"
         } else {
-            "오프라인 모드: 첫 실행 때 일본어 인식 모델(약 48MB)을 한 번만 내려받습니다. 그다음부터는 인터넷 없이 동작합니다."
+            val ready = ModelStore.isReady(this)
+            val big = ModelStore.downloadSummary()
+            if (ready) {
+                "고성능 일본어 모델(SenseVoice) 준비됨 — 이제 인터넷 없이 폰 안에서 인식·번역합니다."
+            } else {
+                "첫 시작 때 고성능 일본어 인식 모델($big)을 한 번만 내려받습니다. 받은 뒤에는 인터넷 없이, API 키 없이 동작합니다."
+            }
         }
         refreshKeyState()
     }
@@ -227,6 +263,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshPermissionRows()
+        refreshEngineUi()
         if (waitingForOverlayPermission && Settings.canDrawOverlays(this)) {
             waitingForOverlayPermission = false
             beginStart()
@@ -242,8 +279,9 @@ class MainActivity : AppCompatActivity() {
         }
         if (currentMode.isAi && apiKeyInput.text.toString().trim().length < 12) {
             statusText.text =
-                "${currentMode.label} 모드는 API 키가 필요합니다. 아래 '번역 엔진'에 키를 넣어 주세요."
+                "${currentMode.label} 모드는 API 키가 필요합니다. 아래 '고급 설정'에 키를 넣어 주세요."
             toast("API 키를 먼저 넣어 주세요")
+            setAdvancedOpen(true)
             apiKeyInput.requestFocus()
             return
         }

@@ -11,8 +11,13 @@ android {
         applicationId = "com.ryujini.jakolivesubtitle"
         minSdk = 29
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.2.0"
+
+        // Phones only: keeps the bundled sherpa-onnx native libraries from bloating the APK.
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
 
     buildTypes {
@@ -49,8 +54,9 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
-    // Offline Japanese speech recognition
-    implementation("com.alphacephei:vosk-android:0.3.47")
+    // Key-free on-device speech recognition: sherpa-onnx (SenseVoiceSmall int8 + Silero VAD).
+    // The official AAR is bundled in app/libs so the CI build needs no extra download step.
+    implementation(files("libs/sherpa-onnx-1.13.8.aar"))
 
     // On-device Japanese -> Korean translation
     implementation("com.google.mlkit:translate:17.0.3")

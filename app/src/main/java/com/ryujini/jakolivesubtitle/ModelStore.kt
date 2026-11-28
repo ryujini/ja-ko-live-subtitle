@@ -6,156 +6,176 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.zip.ZipInputStream
 
 /**
- * Downloads and unpacks the small Japanese Vosk model (~48MB) into app internal storage
- * on first use. Afterwards everything runs offline.
+ * Downloads the key-free high-performance Japanese speech model into app internal storage
+ * on first use: Sherpa-ONNX **SenseVoiceSmall (int8)** plus its token table, and the small
+ * Silero VAD model that cuts the drama's audio into speech segments.
+ *
+ * After the first download everything runs on the phone, offline, with no API key.
+ * Files are fetched from the official sherpa-onnx Hugging Face repository.
  */
 object ModelStore {
 
     private const val TAG = "ModelStore"
-    private const val ZIP_URL = "https://alphacephei.com/vosk/models/vosk-model-small-ja-0.22.zip"
-    private const val MIN_ZIP_BYTES = 1_000_000L
+    private const val HF_BASE =
+        "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main"
 
-    fun modelDir(context: Context): File = File(context.filesDir, "vosk-model-ja")
+    const val MODEL_FILE = "model.int8.onnx"
+    const val TOKENS_FILE = "tokens.txt"
+    const val VAD_FILE = "silero_vad.onnx"
 
-    fun isReady(context: Context): Boolean = isReadyDir(modelDir(context))
+    private const val MODEL_URL = "$HF_BASE/$MODEL_FILE"
+    private const val TOKENS_URL = "$HF_BASE/$TOKENS_FILE"
 
-    private fun isReadyDir(dir: File): Boolean =
-        File(dir, "conf").isDirectory && File(dir, "am").isDirectory
+    /** Exact sizes of the published files, used for download progress and integrity. */
+    const val MODEL_BYTES = 239_233_841L
+    const val TOKENS_BYTES = 315_894L
+    private const val MIN_TOKENS_BYTES = 100_000L
+    private const val MIN_VAD_BYTES = 100_000L
+
+    /** Silero VAD ships inside the APK (≈630 KB) and is copied next to the model. */
+    const val VAD_ASSET = "silero_vad.onnx"
+
+    fun modelDir(context: Context): File = File(context.filesDir, "sense-voice")
+
+    fun modelPath(context: Context): File = File(modelDir(context), MODEL_FILE)
+
+    fun tokensPath(context: Context): File = File(modelDir(context), TOKENS_FILE)
+
+    fun vadPath(context: Context): File = File(modelDir(context), VAD_FILE)
+
+    /** True once the big model and the token table are completely on the phone. */
+    fun isReady(context: Context): Boolean {
+        val model = modelPath(context)
+        val tokens = tokensPath(context)
+        return model.isFile && model.length() >= MODEL_BYTES - 4096 &&
+            tokens.isFile && tokens.length() >= MIN_TOKENS_BYTES
+    }
+
+    /** Progress always says how big the download is, so the user knows what to expect. */
+    fun downloadSummary(): String = "약 " + (MODEL_BYTES / (1024 * 1024)) + "MB"
 
     /**
-     * @param onProgress percent 0..100 while downloading, -1 when unpacking.
+     * Makes sure the model directory holds the recognizer model, its tokens and the VAD model.
+     *
+     * @param onProgress percent 0..100 while downloading the big model, -1 when finishing up.
      * @return the model directory, or null on failure.
      */
     fun ensureModel(context: Context, onProgress: (Int) -> Unit): File? {
         val dir = modelDir(context)
-        if (isReadyDir(dir)) return dir
+        if (!dir.isDirectory && !dir.mkdirs()) {
+            Log.e(TAG, "cannot create model dir $dir")
+            return null
+        }
 
-        val cacheRoot = File(context.cacheDir, "vosk").apply { mkdirs() }
-        val zip = File(cacheRoot, "vosk-model-small-ja-0.22.zip")
+        if (!copyAsset(context, VAD_ASSET, vadPath(context))) {
+            Log.e(TAG, "cannot prepare VAD model")
+            return null
+        }
 
-        if (!zip.exists() || zip.length() < MIN_ZIP_BYTES) {
-            if (!download(ZIP_URL, zip, onProgress)) {
+        val model = modelPath(context)
+        if (model.length() < MODEL_BYTES - 4096) {
+            if (!fetch(MODEL_URL, model, MODEL_BYTES, onProgress)) {
                 Log.e(TAG, "model download failed")
                 return null
             }
         }
 
+        val tokens = tokensPath(context)
+        if (tokens.length() < MIN_TOKENS_BYTES) {
+            if (!fetch(TOKENS_URL, tokens, TOKENS_BYTES, null)) {
+                Log.e(TAG, "tokens download failed")
+                return null
+            }
+        }
+
         onProgress(-1)
-        val unpackRoot = File(cacheRoot, "unpack")
-        unpackRoot.deleteRecursively()
-        unpackRoot.mkdirs()
-        if (!unzip(zip, unpackRoot)) {
-            Log.e(TAG, "model unzip failed")
-            return null
-        }
-
-        val inner = unpackRoot.listFiles()?.firstOrNull { it.isDirectory } ?: unpackRoot
-        dir.deleteRecursively()
-        val moved = if (inner == unpackRoot) {
-            copyDir(inner, dir)
-        } else {
-            inner.renameTo(dir)
-        }
-        if (!moved) {
-            copyDir(inner, dir)
-        }
-        zip.delete()
-        unpackRoot.deleteRecursively()
-
-        return if (isReadyDir(dir)) dir else null
+        return if (isReady(context)) dir else null
     }
 
-    private fun copyDir(from: File, to: File): Boolean = try {
-        to.mkdirs()
-        from.copyRecursively(to, overwrite = true)
-        true
-    } catch (e: Exception) {
-        Log.e(TAG, "copy failed", e)
-        false
+    private fun copyAsset(context: Context, name: String, target: File): Boolean {
+        if (target.isFile && target.length() >= MIN_VAD_BYTES) return true
+        return try {
+            context.assets.open(name).use { input ->
+                FileOutputStream(target).use { out -> input.copyTo(out, 64 * 1024) }
+            }
+            target.length() >= MIN_VAD_BYTES
+        } catch (e: Exception) {
+            Log.e(TAG, "asset copy failed: $name", e)
+            false
+        }
     }
 
-    private fun download(url: String, target: File, onProgress: (Int) -> Unit): Boolean {
+    /**
+     * Downloads [url] to [target], resuming a partial file when the server supports it.
+     * The file is kept when a transfer breaks so the next attempt continues where it stopped.
+     */
+    private fun fetch(
+        url: String,
+        target: File,
+        expectedBytes: Long,
+        onProgress: ((Int) -> Unit)?
+    ): Boolean {
+        var have = if (target.isFile) target.length() else 0L
+        if (expectedBytes > 0 && have == expectedBytes) return true
+        if (expectedBytes > 0 && have > expectedBytes) {
+            target.delete()
+            have = 0
+        }
+
         var conn: HttpURLConnection? = null
-        var ok = false
         try {
             conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 20_000
                 readTimeout = 30_000
                 instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "JaKoLiveSubtitle/1.1")
+                setRequestProperty("User-Agent", "JaKoLiveSubtitle/1.2")
+                if (have > 0) setRequestProperty("Range", "bytes=$have-")
             }
             val code = conn.responseCode
-            if (code !in 200..299) {
+            if (code == HttpURLConnection.HTTP_OK) {
+                // Server ignored the range request: start the file over.
+                have = 0
+            } else if (code != HttpURLConnection.HTTP_PARTIAL) {
                 Log.e(TAG, "http $code for $url")
                 return false
             }
-            val total = conn.contentLengthLong
-            val tmp = File(target.parentFile, target.name + ".part")
-            var copied = 0L
-            var lastPct = -1
+
+            val total = if (expectedBytes > 0) expectedBytes else conn.contentLengthLong + have
             conn.inputStream.use { input ->
-                FileOutputStream(tmp).use { out ->
-                    val buf = ByteArray(64 * 1024)
+                FileOutputStream(target, have > 0).use { out ->
+                    val buf = ByteArray(256 * 1024)
+                    var copied = have
+                    var lastPct = -1
                     while (true) {
                         val read = input.read(buf)
                         if (read < 0) break
                         out.write(buf, 0, read)
                         copied += read
-                        if (total > 0) {
-                            val pct = ((copied * 100) / total).toInt()
+                        if (onProgress != null && total > 0) {
+                            val pct = ((copied * 100) / total).toInt().coerceIn(0, 100)
                             if (pct != lastPct) {
                                 lastPct = pct
                                 onProgress(pct)
                             }
                         }
                     }
+                    out.flush()
                 }
             }
-            if (copied < MIN_ZIP_BYTES) {
-                Log.e(TAG, "downloaded file too small: $copied")
-                tmp.delete()
-                return false
-            }
-            ok = tmp.renameTo(target)
-            if (!ok) {
-                tmp.copyTo(target, overwrite = true)
-                tmp.delete()
-                ok = true
-            }
         } catch (e: Exception) {
-            Log.e(TAG, "download error", e)
-            target.delete()
-            ok = false
+            Log.e(TAG, "download error for $url", e)
+            return false
         } finally {
             conn?.disconnect()
         }
-        return ok
-    }
 
-    private fun unzip(zip: File, dest: File): Boolean = try {
-        ZipInputStream(zip.inputStream().buffered()).use { zis ->
-            var entry = zis.nextEntry
-            while (entry != null) {
-                val name = entry.name
-                if (name.isNotBlank()) {
-                    val outFile = File(dest, name)
-                    if (entry.isDirectory) {
-                        outFile.mkdirs()
-                    } else {
-                        outFile.parentFile?.mkdirs()
-                        FileOutputStream(outFile).use { out -> zis.copyTo(out) }
-                    }
-                }
-                zis.closeEntry()
-                entry = zis.nextEntry
-            }
+        val size = target.length()
+        if (expectedBytes > 0 && size < expectedBytes) {
+            Log.e(TAG, "incomplete download $size / $expectedBytes for $url")
+            return false
         }
-        true
-    } catch (e: Exception) {
-        Log.e(TAG, "unzip error", e)
-        false
+        return true
     }
 }
