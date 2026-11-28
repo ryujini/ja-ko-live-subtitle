@@ -117,11 +117,13 @@ class CaptionEngine(private val context: Context) {
 
         job = scope.launch {
             try {
-                if (mode == Prefs.Mode.OFFLINE) prepareOffline()
-                if (!active) return@launch
+                // Start the capture session right away: the screen-capture consent is freshest now,
+                // and the model check/download below can run while the session is already live.
                 startCapture(resultCode, data)
                 if (!active) return@launch
                 if (mode == Prefs.Mode.OFFLINE) {
+                    prepareOffline()
+                    if (!active) return@launch
                     postStatus("듣는 중 · 오프라인 (SenseVoice) — 일본어 소리를 재생하세요")
                     startOfflineWorker()
                     listenOffline()
@@ -204,7 +206,7 @@ class CaptionEngine(private val context: Context) {
                     if (pct < 0) {
                         "음성 인식 모델 준비 마무리 중…"
                     } else {
-                        "고성능 일본어 모델 내려받는 중… $pct% (${ModelStore.downloadSummary()})"
+                        "고성능 일본어 모델 받는 중… $pct%"
                     }
                 )
             } ?: throw IllegalStateException(
@@ -241,7 +243,7 @@ class CaptionEngine(private val context: Context) {
                             sileroVadModelConfig = SileroVadModelConfig(
                                 model = ModelStore.vadPath(context).absolutePath,
                                 threshold = 0.5f,
-                                minSilenceDuration = 0.45f,
+                                minSilenceDuration = 0.4f,
                                 minSpeechDuration = 0.25f,
                                 windowSize = 512,
                                 maxSpeechDuration = 8.0f
