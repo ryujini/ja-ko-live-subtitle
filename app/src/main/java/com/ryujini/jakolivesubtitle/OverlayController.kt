@@ -40,11 +40,17 @@ class OverlayController(
     private var pendingLines: List<String> = emptyList()
     private var pendingStatus: String = ""
 
-    val isShowing: Boolean get() = barView != null
+    private var visible = false
+
+    val isShowing: Boolean get() = visible
 
     fun show() {
+        visible = true
         main.post {
-            if (!Settings.canDrawOverlays(context)) return@post
+            if (!Settings.canDrawOverlays(context)) {
+                visible = false
+                return@post
+            }
             if (barView == null) showBar()
             if (subtitleView == null) showSubtitle()
             applyPressedState()
@@ -52,6 +58,7 @@ class OverlayController(
     }
 
     fun hide() {
+        visible = false
         main.post {
             barView?.let { view ->
                 try {
@@ -78,11 +85,13 @@ class OverlayController(
 
     fun setLines(lines: List<String>) {
         pendingLines = lines
+        if (!visible) return
         main.post { renderLines() }
     }
 
     fun setStatus(status: String) {
         pendingStatus = status
+        if (!visible) return
         main.post {
             if (statusText == null) showSubtitle()
             statusText?.text = status
@@ -90,6 +99,7 @@ class OverlayController(
     }
 
     fun setPaused(paused: Boolean) {
+        if (!visible) return
         main.post {
             pausedState = paused
             applyPressedState()
@@ -97,6 +107,7 @@ class OverlayController(
     }
 
     fun setActive(active: Boolean) {
+        if (!visible) return
         main.post {
             activeState = active
             applyPressedState()
