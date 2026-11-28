@@ -68,7 +68,15 @@ class MainActivity : AppCompatActivity() {
 
         if (intent?.getBooleanExtra(EXTRA_START_CAPTURE, false) == true) {
             statusText.text = "화면 캡처를 허용하면 자막이 다시 시작됩니다."
+            window.decorView.post { beginStart() }
         }
+
+        ContextCompat.registerReceiver(
+            this,
+            exitReceiver,
+            IntentFilter(SubtitleService.ACTION_EXIT_APP),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -79,23 +87,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    override fun onStart() {
-        super.onStart()
-        ContextCompat.registerReceiver(
-            this,
-            exitReceiver,
-            IntentFilter(SubtitleService.ACTION_EXIT_APP),
-            ContextCompat.RECEIVER_NOT_EXPORTED
-        )
-    }
-
-    override fun onStop() {
+    override fun onDestroy() {
         try {
             unregisterReceiver(exitReceiver)
         } catch (e: Exception) {
             // not registered
         }
-        super.onStop()
+        super.onDestroy()
     }
 
     override fun onResume() {

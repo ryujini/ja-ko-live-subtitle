@@ -201,7 +201,7 @@ class OverlayController(
                     startY = params.y
                     touchX = event.rawX
                     touchY = event.rawY
-                    false
+                    true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - touchX).roundToInt()
@@ -215,7 +215,7 @@ class OverlayController(
                             // window already gone
                         }
                     }
-                    false
+                    true
                 }
                 else -> false
             }
