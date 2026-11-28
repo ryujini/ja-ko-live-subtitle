@@ -99,6 +99,7 @@ class MainActivity : AppCompatActivity() {
         engineSummary.setOnClickListener { setAdvancedOpen(!advancedOpen) }
         advancedToggle.setOnClickListener { setAdvancedOpen(!advancedOpen) }
 
+        Prefs.migrateToKeyFreeDefault(this)
         setUpEngineSettings()
 
         if (intent?.getBooleanExtra(EXTRA_START_CAPTURE, false) == true) {

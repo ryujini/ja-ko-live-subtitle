@@ -47,6 +47,19 @@ object Prefs {
 
     fun hasKey(context: Context, mode: Mode): Boolean = apiKey(context, mode).isNotBlank()
 
+    /**
+     * v1.2.0 made the key-free engine the default. On the first launch after the update,
+     * an AI engine that was left selected without a key would only block the user, so it
+     * is switched back to the offline engine once.
+     */
+    fun migrateToKeyFreeDefault(context: Context) {
+        val store = sp(context)
+        if (store.getBoolean("key_free_default_1_2", false)) return
+        val mode = mode(context)
+        if (mode.isAi && !hasKey(context, mode)) setMode(context, Mode.OFFLINE)
+        store.edit().putBoolean("key_free_default_1_2", true).apply()
+    }
+
     fun overlayPosition(context: Context): Pair<Int, Int>? {
         val x = sp(context).getInt("overlay_x", Int.MIN_VALUE)
         val y = sp(context).getInt("overlay_y", Int.MIN_VALUE)
