@@ -9,15 +9,20 @@ import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.ImageButton
 import android.widget.TextView
+import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Two floating windows over other apps:
- *  - a small draggable control bar (play / pause / exit) at the top
- *  - a bottom subtitle box showing up to three Korean lines plus a status line
+ * One floating panel over other apps: a compact ▶ / ⏸ / ✕ pill with a tiny status label,
+ * attached right above the translucent subtitle box (up to three Korean lines).
+ *
+ * The whole panel can be dragged by touch anywhere except that a tap on a button still
+ * performs its action (a touch only becomes a drag once it moves past the touch slop).
  */
 class OverlayController(
     private val context: Context,
@@ -29,9 +34,10 @@ class OverlayController(
     private val windowManager =
         context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val main = Handler(Looper.getMainLooper())
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
 
-    private var barView: View? = null
-    private var subtitleView: View? = null
+    private var panel: View? = null
+    private var params: WindowManager.LayoutParams? = null
     private var subtitleText: TextView? = null
     private var statusText: TextView? = null
     private var playButton: ImageButton? = null
@@ -40,6 +46,8 @@ class OverlayController(
     private var pendingLines: List<String> = emptyList()
     private var pendingStatus: String = ""
 
+    private var pausedState = false
+    private var activeState = false
     private var visible = false
 
     val isShowing: Boolean get() = visible
@@ -51,31 +59,25 @@ class OverlayController(
                 visible = false
                 return@post
             }
-            if (barView == null) showBar()
-            if (subtitleView == null) showSubtitle()
+            if (panel == null) addPanel()
             applyPressedState()
+            renderLines()
+            statusText?.text = pendingStatus
         }
     }
 
     fun hide() {
         visible = false
         main.post {
-            barView?.let { view ->
+            panel?.let { view ->
                 try {
                     windowManager.removeView(view)
                 } catch (e: Exception) {
                     // already detached
                 }
             }
-            subtitleView?.let { view ->
-                try {
-                    windowManager.removeView(view)
-                } catch (e: Exception) {
-                    // already detached
-                }
-            }
-            barView = null
-            subtitleView = null
+            panel = null
+            params = null
             subtitleText = null
             statusText = null
             playButton = null
@@ -93,29 +95,22 @@ class OverlayController(
         pendingStatus = status
         if (!visible) return
         main.post {
-            if (statusText == null) showSubtitle()
+            if (panel == null) addPanel()
             statusText?.text = status
         }
     }
 
     fun setPaused(paused: Boolean) {
+        pausedState = paused
         if (!visible) return
-        main.post {
-            pausedState = paused
-            applyPressedState()
-        }
+        main.post { applyPressedState() }
     }
 
     fun setActive(active: Boolean) {
+        activeState = active
         if (!visible) return
-        main.post {
-            activeState = active
-            applyPressedState()
-        }
+        main.post { applyPressedState() }
     }
-
-    private var pausedState = false
-    private var activeState = false
 
     private fun applyPressedState() {
         playButton?.alpha = if (activeState && !pausedState) 0.45f else 1f
@@ -123,113 +118,147 @@ class OverlayController(
     }
 
     private fun renderLines() {
-        if (subtitleText == null) showSubtitle()
+        if (panel == null) return
         subtitleText?.text = pendingLines.joinToString("\n")
     }
 
-    private fun showBar() {
+    private fun addPanel() {
         val inflater = LayoutInflater.from(context)
-        val view = inflater.inflate(R.layout.overlay_bar, null)
-        val params = WindowManager.LayoutParams(
+        val view = inflater.inflate(R.layout.overlay_panel, null)
+        val metrics = context.resources.displayMetrics
+
+        val layoutParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dp(28)
-        }
-
-        val play = view.findViewById<ImageButton>(R.id.btnPlay)
-        val pause = view.findViewById<ImageButton>(R.id.btnPause)
-        val exit = view.findViewById<ImageButton>(R.id.btnExit)
-
-        play.setOnClickListener { onPlay() }
-        pause.setOnClickListener { onPause() }
-        exit.setOnClickListener { onExit() }
-
-        playButton = play
-        pauseButton = pause
-
-        try {
-            windowManager.addView(view, params)
-        } catch (e: Exception) {
-            return
-        }
-        barView = view
-        makeDraggable(view, params)
-    }
-
-    private fun showSubtitle() {
-        if (subtitleView != null) return
-        val inflater = LayoutInflater.from(context)
-        val view = inflater.inflate(R.layout.overlay_subtitle, null)
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            y = dp(96)
+            gravity = Gravity.TOP or Gravity.START
+            // Placed for real once the panel has been measured (see below).
+            x = 0
+            y = metrics.heightPixels
         }
 
         val text = view.findViewById<TextView>(R.id.subtitleText)
         val status = view.findViewById<TextView>(R.id.statusText)
+        val play = view.findViewById<ImageButton>(R.id.btnPlay)
+        val pause = view.findViewById<ImageButton>(R.id.btnPause)
+        val exit = view.findViewById<ImageButton>(R.id.btnExit)
 
-        val metrics = context.resources.displayMetrics
-        text.maxWidth = (metrics.widthPixels * 0.92f).toInt()
-        status.maxWidth = (metrics.widthPixels * 0.92f).toInt()
-        text.text = pendingLines.joinToString("\n")
-        status.text = pendingStatus
+        text.maxWidth = (metrics.widthPixels * 0.9f).toInt()
+        status.maxWidth = (metrics.widthPixels * 0.6f).toInt()
+
+        play.setOnTouchListener(DragTouch(layoutParams, view) { onPlay() })
+        pause.setOnTouchListener(DragTouch(layoutParams, view) { onPause() })
+        exit.setOnTouchListener(DragTouch(layoutParams, view) { onExit() })
+        view.setOnTouchListener(DragTouch(layoutParams, view, null))
 
         try {
-            windowManager.addView(view, params)
+            windowManager.addView(view, layoutParams)
         } catch (e: Exception) {
             return
         }
-        subtitleView = view
+
+        panel = view
+        params = layoutParams
         subtitleText = text
         statusText = status
+        playButton = play
+        pauseButton = pause
+
+        text.text = pendingLines.joinToString("\n")
+        status.text = pendingStatus
+
+        view.post { placeInitial(layoutParams, view) }
     }
 
-    private fun makeDraggable(view: View, params: WindowManager.LayoutParams) {
-        var startX = 0
-        var startY = 0
-        var touchX = 0f
-        var touchY = 0f
-        view.setOnTouchListener { _, event ->
+    private fun placeInitial(layoutParams: WindowManager.LayoutParams, view: View) {
+        val metrics = context.resources.displayMetrics
+        val width = if (view.width > 0) view.width else view.measuredWidth
+        val height = if (view.height > 0) view.height else view.measuredHeight
+        val maxX = max(0, metrics.widthPixels - width)
+        val maxY = max(0, metrics.heightPixels - height)
+
+        val saved = Prefs.overlayPosition(context)
+        if (saved != null) {
+            layoutParams.x = saved.first.coerceIn(0, maxX)
+            layoutParams.y = saved.second.coerceIn(0, maxY)
+        } else {
+            layoutParams.x = maxX / 2
+            layoutParams.y = max(0, metrics.heightPixels - height - dp(110))
+        }
+        try {
+            windowManager.updateViewLayout(view, layoutParams)
+        } catch (e: Exception) {
+            // panel already gone
+        }
+    }
+
+    /** Drag anywhere; a touch that never passes the slop turns into the button's click. */
+    private inner class DragTouch(
+        private val layoutParams: WindowManager.LayoutParams,
+        private val view: View,
+        private val click: (() -> Unit)?
+    ) : View.OnTouchListener {
+
+        private var downRawX = 0f
+        private var downRawY = 0f
+        private var startX = 0
+        private var startY = 0
+        private var dragging = false
+
+        override fun onTouch(v: View, event: MotionEvent): Boolean {
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    startX = params.x
-                    startY = params.y
-                    touchX = event.rawX
-                    touchY = event.rawY
-                    true
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startX = layoutParams.x
+                    startY = layoutParams.y
+                    dragging = false
+                    return true
                 }
+
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = (event.rawX - touchX).roundToInt()
-                    val dy = (event.rawY - touchY).roundToInt()
-                    if (dx != 0 || dy != 0) {
-                        params.x = startX + dx
-                        params.y = startY + dy
+                    val dx = (event.rawX - downRawX).roundToInt()
+                    val dy = (event.rawY - downRawY).roundToInt()
+                    if (!dragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                        dragging = true
+                    }
+                    if (dragging) {
+                        val metrics = context.resources.displayMetrics
+                        val width = if (view.width > 0) view.width else view.measuredWidth
+                        val height = if (view.height > 0) view.height else view.measuredHeight
+                        layoutParams.x = (startX + dx)
+                            .coerceIn(0, max(0, metrics.widthPixels - width))
+                        layoutParams.y = (startY + dy)
+                            .coerceIn(dp(2), max(dp(2), metrics.heightPixels - height - dp(2)))
                         try {
-                            windowManager.updateViewLayout(view, params)
+                            windowManager.updateViewLayout(view, layoutParams)
                         } catch (e: Exception) {
-                            // window already gone
+                            // panel already gone
                         }
                     }
-                    true
+                    return true
                 }
-                else -> false
+
+                MotionEvent.ACTION_UP -> {
+                    if (dragging) {
+                        Prefs.saveOverlayPosition(context, layoutParams.x, layoutParams.y)
+                    } else {
+                        click?.invoke()
+                    }
+                    dragging = false
+                    return true
+                }
+
+                MotionEvent.ACTION_CANCEL -> {
+                    dragging = false
+                    return true
+                }
             }
+            return false
         }
     }
 

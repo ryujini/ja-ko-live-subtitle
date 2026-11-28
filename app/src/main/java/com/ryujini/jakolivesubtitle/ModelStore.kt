@@ -85,7 +85,7 @@ object ModelStore {
                 connectTimeout = 20_000
                 readTimeout = 30_000
                 instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "JaKoLiveSubtitle/1.0")
+                setRequestProperty("User-Agent", "JaKoLiveSubtitle/1.1")
             }
             val code = conn.responseCode
             if (code !in 200..299) {

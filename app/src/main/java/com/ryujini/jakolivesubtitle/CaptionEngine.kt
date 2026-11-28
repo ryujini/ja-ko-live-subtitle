@@ -22,17 +22,27 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
+import java.io.ByteArrayOutputStream
 import java.util.ArrayDeque
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import kotlin.math.max
+import kotlin.math.sqrt
 
 /**
- * Captures the phone's own playback audio (AudioPlaybackCapture), recognizes Japanese with an
- * offline Vosk model, translates it to Korean on-device with ML Kit and reports up to three
- * subtitle lines to the listener.
+ * Captures the phone's own playback audio (AudioPlaybackCapture) and reports up to three
+ * Korean subtitle lines.
+ *
+ * Three engines:
+ *  - GEMINI / OPENAI: energy based voice activity detection cuts the stream into speech
+ *    chunks (2.5-3.5 s of talk, flushed on ~0.5 s of silence or at 4 s), each chunk goes to
+ *    the cloud as a small WAV and comes back as one Korean subtitle line.
+ *  - OFFLINE: on-device Vosk recognition + ML Kit translation, no network needed.
  */
 class CaptionEngine(private val context: Context) {
 
@@ -47,12 +57,18 @@ class CaptionEngine(private val context: Context) {
     private val main = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var job: Job? = null
+    private var aiWorker: Job? = null
 
+    private var mode: Prefs.Mode = Prefs.Mode.GEMINI
+
+    // Offline engine state
     private var model: Model? = null
     private var translator: Translator? = null
+    private var recognizer: Recognizer? = null
+
+    // Capture state
     private var projection: MediaProjection? = null
     private var audioRecord: AudioRecord? = null
-    private var recognizer: Recognizer? = null
     private var sampleFactor = 1
 
     @Volatile
@@ -62,6 +78,7 @@ class CaptionEngine(private val context: Context) {
     private var paused = false
 
     private val lines = ArrayDeque<String>()
+    private val chunkQueue = LinkedBlockingQueue<ByteArray>(2)
 
     val isActive: Boolean get() = active
     val isPaused: Boolean get() = paused
@@ -70,19 +87,35 @@ class CaptionEngine(private val context: Context) {
 
     fun start(resultCode: Int, data: Intent) {
         if (active) {
-            if (paused) {
-                resume()
-            }
+            if (paused) resume()
             return
         }
+        mode = Prefs.mode(context)
+        if (mode.isAi && !Prefs.hasKey(context, mode)) {
+            postStatus("${mode.label} API 키가 없습니다 — 앱에서 키를 넣어 주세요")
+            postStopped("API 키가 필요합니다")
+            return
+        }
+
         active = true
         paused = false
+        synchronized(lines) { lines.clear() }
+        postLines(emptyList())
+
         job = scope.launch {
             try {
-                prepare()
+                if (mode == Prefs.Mode.OFFLINE) prepareOffline()
                 if (!active) return@launch
                 startCapture(resultCode, data)
-                listen()
+                if (!active) return@launch
+                if (mode == Prefs.Mode.OFFLINE) {
+                    postStatus("듣는 중 · 오프라인 — 일본어 소리를 재생하세요")
+                    listenOffline()
+                } else {
+                    postStatus("듣는 중 · ${mode.label} — 일본어 소리를 재생하세요")
+                    startAiWorker()
+                    listenAi()
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -104,7 +137,7 @@ class CaptionEngine(private val context: Context) {
     fun resume() {
         if (!active) return
         paused = false
-        postStatus("듣는 중 — 일본어 소리를 재생하세요")
+        postStatus("듣는 중 · ${mode.label} — 일본어 소리를 재생하세요")
     }
 
     /** User asked to stop: no onStopped callback. */
@@ -113,6 +146,9 @@ class CaptionEngine(private val context: Context) {
         paused = false
         job?.cancel()
         job = null
+        aiWorker?.cancel()
+        aiWorker = null
+        chunkQueue.clear()
         releaseAudio()
         synchronized(lines) { lines.clear() }
         postLines(emptyList())
@@ -135,7 +171,9 @@ class CaptionEngine(private val context: Context) {
         translator = null
     }
 
-    private suspend fun prepare() {
+    // ------------------------------------------------------------------ offline prepare
+
+    private suspend fun prepareOffline() {
         if (model == null) {
             postStatus("음성 인식 모델 확인 중…")
             val dir = ModelStore.ensureModel(context) { pct ->
@@ -162,6 +200,8 @@ class CaptionEngine(private val context: Context) {
         }
     }
 
+    // ------------------------------------------------------------------ capture
+
     private fun startCapture(resultCode: Int, data: Intent) {
         val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val mp = manager.getMediaProjection(resultCode, data)
@@ -176,9 +216,10 @@ class CaptionEngine(private val context: Context) {
 
         val rec = openRecord(mp) ?: throw IllegalStateException("오디오 캡처를 열지 못했습니다")
         audioRecord = rec
-        recognizer = Recognizer(model, SAMPLE_RATE.toFloat())
+        if (mode == Prefs.Mode.OFFLINE) {
+            recognizer = Recognizer(model, SAMPLE_RATE.toFloat())
+        }
         rec.startRecording()
-        postStatus("듣는 중 — 일본어 소리를 재생하세요")
     }
 
     private fun openRecord(mp: MediaProjection): AudioRecord? {
@@ -223,27 +264,23 @@ class CaptionEngine(private val context: Context) {
         null
     }
 
-    private fun listen() {
-        val rec = audioRecord ?: return
-        val recog = recognizer ?: return
-
-        val chunk = 2_048
-        val raw = ShortArray(chunk * sampleFactor)
-        val mono = ShortArray(chunk)
-        var lastPartialAt = 0L
-        var lastPartial = ""
-
+    /** Reads one block of 16 kHz mono samples; null when the recorder is done. */
+    private fun readBlock(rec: AudioRecord, raw: ShortArray, mono: ShortArray): Int {
         while (active) {
             val read = rec.read(raw, 0, raw.size)
             if (read < 0) {
                 Log.w(TAG, "AudioRecord read error $read")
-                break
+                return -1
             }
             if (read == 0) {
-                Thread.sleep(10)
+                try {
+                    Thread.sleep(5)
+                } catch (e: InterruptedException) {
+                    return -1
+                }
                 continue
             }
-            val count = if (sampleFactor > 1) {
+            return if (sampleFactor > 1) {
                 val frames = read / sampleFactor
                 for (i in 0 until frames) {
                     var sum = 0
@@ -256,12 +293,28 @@ class CaptionEngine(private val context: Context) {
                 raw.copyInto(mono, 0, 0, read)
                 read
             }
-            if (count <= 0) continue
+        }
+        return -1
+    }
 
-            // While paused we still drain the buffer so the next listen starts fresh.
+    // ------------------------------------------------------------------ offline loop
+
+    private fun listenOffline() {
+        val rec = audioRecord ?: return
+        val recog = recognizer ?: return
+
+        val raw = ShortArray(BLOCK_SAMPLES * sampleFactor)
+        val mono = ShortArray(BLOCK_SAMPLES)
+        var lastPartialAt = 0L
+        var lastPartial = ""
+
+        while (active) {
+            val count = readBlock(rec, raw, mono)
+            if (count < 0) break
+            if (count == 0) continue
             if (paused) continue
 
-            val bytes = toBytes(mono, count)
+            val bytes = pcmBytes(mono, count)
             val isFinal = recog.acceptWaveForm(bytes, bytes.size)
             val now = System.currentTimeMillis()
 
@@ -269,7 +322,7 @@ class CaptionEngine(private val context: Context) {
                 val text = jsonField(recog.result, "text")
                 lastPartial = ""
                 if (text.isNotBlank()) {
-                    val korean = translate(text)
+                    val korean = translateLocal(text)
                     if (korean.isNotBlank()) addLine(korean)
                 }
                 postLines(currentLines(null))
@@ -282,12 +335,166 @@ class CaptionEngine(private val context: Context) {
                 ) {
                     lastPartial = partial
                     lastPartialAt = now
-                    val korean = translate(partial)
+                    val korean = translateLocal(partial)
                     if (korean.isNotBlank()) postLines(currentLines(korean))
                 }
             }
         }
     }
+
+    private fun translateLocal(text: String): String {
+        val client = translator ?: return ""
+        return try {
+            Tasks.await(client.translate(text)).trim()
+        } catch (e: Exception) {
+            Log.e(TAG, "translate failed", e)
+            ""
+        }
+    }
+
+    // ------------------------------------------------------------------ AI loop
+
+    private fun startAiWorker() {
+        if (aiWorker != null) return
+        aiWorker = scope.launch {
+            while (isActive) {
+                val chunk: ByteArray?
+                try {
+                    chunk = chunkQueue.poll(250, TimeUnit.MILLISECONDS)
+                } catch (e: InterruptedException) {
+                    break
+                }
+                if (chunk == null) continue
+                if (!active) break
+                if (paused) continue
+                processChunk(chunk)
+            }
+        }
+    }
+
+    private fun listenAi() {
+        val rec = audioRecord ?: return
+        val raw = ShortArray(BLOCK_SAMPLES * sampleFactor)
+        val mono = ShortArray(BLOCK_SAMPLES)
+
+        val chunk = ByteArrayOutputStream()
+        val preRoll = ArrayDeque<ByteArray>()
+        var noiseFloor = 400.0
+        var inSpeech = false
+        var voicedMs = 0
+        var silenceMs = 0
+        var chunkMs = 0
+
+        fun resetChunk() {
+            chunk.reset()
+            inSpeech = false
+            voicedMs = 0
+            silenceMs = 0
+            chunkMs = 0
+        }
+
+        while (active) {
+            val count = readBlock(rec, raw, mono)
+            if (count < 0) break
+            if (count == 0) continue
+            if (paused) {
+                resetChunk()
+                preRoll.clear()
+                continue
+            }
+
+            val blockMs = count * 1000 / SAMPLE_RATE
+            val rms = rms(mono, count)
+            val threshold = max(MIN_RMS, noiseFloor * NOISE_FACTOR)
+            val voiced = rms > threshold
+            val block = pcmBytes(mono, count)
+
+            if (voiced) {
+                if (!inSpeech) {
+                    inSpeech = true
+                    voicedMs = 0
+                    silenceMs = 0
+                    chunkMs = 0
+                    chunk.reset()
+                    while (preRoll.size > 0) {
+                        val frame = preRoll.removeFirst()
+                        chunk.write(frame)
+                        chunkMs += frame.size * 1000 / (SAMPLE_RATE * 2)
+                    }
+                }
+                chunk.write(block)
+                chunkMs += blockMs
+                voicedMs += blockMs
+                silenceMs = 0
+            } else {
+                noiseFloor = noiseFloor * 0.95 + rms * 0.05
+                if (inSpeech) {
+                    chunk.write(block)
+                    chunkMs += blockMs
+                    silenceMs += blockMs
+                } else {
+                    preRoll.addLast(block)
+                    while (preRoll.size > PRE_ROLL_BLOCKS) preRoll.removeFirst()
+                }
+            }
+
+            val silenceFlush = inSpeech && silenceMs >= SILENCE_FLUSH_MS
+            val lengthFlush = inSpeech && chunkMs >= MAX_CHUNK_MS
+            if (silenceFlush || lengthFlush) {
+                if (voicedMs >= MIN_VOICED_MS) enqueue(chunk.toByteArray())
+                resetChunk()
+                preRoll.clear()
+            }
+        }
+    }
+
+    private fun enqueue(pcm: ByteArray) {
+        if (pcm.isEmpty()) return
+        if (!chunkQueue.offer(pcm)) {
+            // Keep the freshest audio: drop the oldest pending chunk.
+            chunkQueue.poll()
+            chunkQueue.offer(pcm)
+        }
+    }
+
+    private fun processChunk(pcm: ByteArray) {
+        val apiKey = Prefs.apiKey(context, mode)
+        if (apiKey.isBlank()) {
+            postStatus("${mode.label} API 키가 없습니다 — 앱에서 키를 넣어 주세요")
+            return
+        }
+        val wav = AiClient.Wav.pcm16ToWav(pcm, SAMPLE_RATE)
+        try {
+            val raw = when (mode) {
+                Prefs.Mode.GEMINI -> AiClient.geminiTranslate(apiKey, wav)
+                Prefs.Mode.OPENAI -> AiClient.openaiTranslate(apiKey, wav)
+                Prefs.Mode.OFFLINE -> ""
+            }
+            val line = AiClient.subtitle(raw)
+            if (line.isNotBlank()) {
+                addLine(line)
+                postLines(currentLines(null))
+            }
+        } catch (e: AiClient.AiException) {
+            Log.w(TAG, "AI request failed (${e.status}) ${e.message}")
+            val auth = e.status == 401 || e.status == 403 ||
+                (e.status == 400 && (e.message?.contains("API key", true) == true ||
+                    e.message?.contains("API_KEY_INVALID", true) == true))
+            if (auth) {
+                postStatus("⚠ API 키가 올바르지 않습니다")
+                stopInternal("API 키를 확인해 주세요")
+            } else if (e.status == 429) {
+                postStatus("⚠ 요청이 너무 많습니다 — 잠시 기다리는 중")
+            } else {
+                postStatus("⚠ ${e.message ?: "AI 오류"}")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "AI chunk failed", e)
+            postStatus("⚠ ${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    // ------------------------------------------------------------------ helpers
 
     private fun addLine(korean: String) {
         synchronized(lines) {
@@ -303,17 +510,17 @@ class CaptionEngine(private val context: Context) {
         return if (withPartial.size > MAX_LINES) withPartial.takeLast(MAX_LINES) else withPartial
     }
 
-    private fun translate(text: String): String {
-        val client = translator ?: return ""
-        return try {
-            Tasks.await(client.translate(text)).trim()
-        } catch (e: Exception) {
-            Log.e(TAG, "translate failed", e)
-            ""
+    private fun rms(samples: ShortArray, count: Int): Double {
+        if (count <= 0) return 0.0
+        var sum = 0.0
+        for (i in 0 until count) {
+            val v = samples[i].toDouble()
+            sum += v * v
         }
+        return sqrt(sum / count)
     }
 
-    private fun toBytes(samples: ShortArray, count: Int): ByteArray {
+    private fun pcmBytes(samples: ShortArray, count: Int): ByteArray {
         val out = ByteArray(count * 2)
         for (i in 0 until count) {
             val v = samples[i].toInt()
@@ -333,9 +540,12 @@ class CaptionEngine(private val context: Context) {
         if (!active) return
         active = false
         paused = false
+        chunkQueue.clear()
         releaseAudio()
         job?.cancel()
         job = null
+        aiWorker?.cancel()
+        aiWorker = null
         postStopped(reason)
     }
 
@@ -382,5 +592,14 @@ class CaptionEngine(private val context: Context) {
         private const val TAG = "CaptionEngine"
         const val SAMPLE_RATE = 16_000
         private const val MAX_LINES = 3
+
+        /** ~40 ms read blocks at 16 kHz. */
+        private const val BLOCK_SAMPLES = 640
+        private const val PRE_ROLL_BLOCKS = 6
+        private const val MIN_VOICED_MS = 350
+        private const val SILENCE_FLUSH_MS = 500
+        private const val MAX_CHUNK_MS = 4000
+        private const val MIN_RMS = 320.0
+        private const val NOISE_FACTOR = 2.2
     }
 }

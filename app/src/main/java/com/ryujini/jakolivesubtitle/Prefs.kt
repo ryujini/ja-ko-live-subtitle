@@ -1,0 +1,56 @@
+package com.ryujini.jakolivesubtitle
+
+import android.content.Context
+
+/**
+ * Small SharedPreferences store: which engine to use, the API key for it and where the
+ * floating subtitle panel was last left.
+ */
+object Prefs {
+
+    enum class Mode(val id: String, val label: String) {
+        GEMINI("gemini", "Gemini AI"),
+        OPENAI("openai", "OpenAI"),
+        OFFLINE("offline", "오프라인");
+
+        val isAi: Boolean get() = this != OFFLINE
+
+        companion object {
+            fun from(id: String?): Mode = entries.firstOrNull { it.id == id } ?: GEMINI
+        }
+    }
+
+    private const val FILE = "jako_settings"
+
+    private fun sp(context: Context) =
+        context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+
+    fun mode(context: Context): Mode =
+        Mode.from(sp(context).getString("mode", Mode.GEMINI.id))
+
+    fun setMode(context: Context, mode: Mode) {
+        sp(context).edit().putString("mode", mode.id).apply()
+    }
+
+    fun apiKey(context: Context, mode: Mode): String {
+        if (mode == Mode.OFFLINE) return ""
+        return sp(context).getString(mode.id + "_key", "").orEmpty()
+    }
+
+    fun setApiKey(context: Context, mode: Mode, key: String) {
+        if (mode == Mode.OFFLINE) return
+        sp(context).edit().putString(mode.id + "_key", key.trim()).apply()
+    }
+
+    fun hasKey(context: Context, mode: Mode): Boolean = apiKey(context, mode).isNotBlank()
+
+    fun overlayPosition(context: Context): Pair<Int, Int>? {
+        val x = sp(context).getInt("overlay_x", Int.MIN_VALUE)
+        val y = sp(context).getInt("overlay_y", Int.MIN_VALUE)
+        return if (x == Int.MIN_VALUE || y == Int.MIN_VALUE) null else x to y
+    }
+
+    fun saveOverlayPosition(context: Context, x: Int, y: Int) {
+        sp(context).edit().putInt("overlay_x", x).putInt("overlay_y", y).apply()
+    }
+}

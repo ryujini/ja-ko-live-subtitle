@@ -1,28 +1,45 @@
 package com.ryujini.jakolivesubtitle
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Typeface
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.InputType
+import android.view.View
 import android.widget.Button
+import android.widget.EditText
+import android.widget.RadioGroup
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.widget.doAfterTextChanged
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var overlayRow: TextView
     private lateinit var micRow: TextView
     private lateinit var statusText: TextView
+    private lateinit var modelInfo: TextView
+    private lateinit var engineGroup: RadioGroup
+    private lateinit var keyRow: View
+    private lateinit var apiKeyInput: EditText
+    private lateinit var toggleKeyButton: Button
+    private lateinit var keyHint: TextView
+    private lateinit var keyState: TextView
+
+    private var currentMode: Prefs.Mode = Prefs.Mode.GEMINI
+    private var keyVisible = false
     private var waitingForOverlayPermission = false
 
     private val captureLauncher =
@@ -62,9 +79,18 @@ class MainActivity : AppCompatActivity() {
         overlayRow = findViewById(R.id.overlayRow)
         micRow = findViewById(R.id.micRow)
         statusText = findViewById(R.id.statusText)
+        modelInfo = findViewById(R.id.modelInfo)
+        engineGroup = findViewById(R.id.engineGroup)
+        keyRow = findViewById(R.id.keyRow)
+        apiKeyInput = findViewById(R.id.apiKeyInput)
+        toggleKeyButton = findViewById(R.id.toggleKey)
+        keyHint = findViewById(R.id.keyHint)
+        keyState = findViewById(R.id.keyState)
 
         findViewById<Button>(R.id.startButton).setOnClickListener { beginStart() }
         overlayRow.setOnClickListener { openOverlaySettings() }
+
+        setUpEngineSettings()
 
         if (intent?.getBooleanExtra(EXTRA_START_CAPTURE, false) == true) {
             statusText.text = "화면 캡처를 허용하면 자막이 다시 시작됩니다."
@@ -78,6 +104,108 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
     }
+
+    // ------------------------------------------------------------- engine settings
+
+    private fun setUpEngineSettings() {
+        currentMode = Prefs.mode(this)
+        engineGroup.check(radioIdFor(currentMode))
+
+        apiKeyInput.setText(Prefs.apiKey(this, currentMode))
+        apiKeyInput.doAfterTextChanged { text ->
+            Prefs.setApiKey(this, currentMode, text?.toString().orEmpty())
+            refreshKeyState()
+        }
+
+        toggleKeyButton.setOnClickListener {
+            keyVisible = !keyVisible
+            applyKeyVisibility()
+        }
+
+        keyHint.setOnClickListener { openUrl("https://aistudio.google.com/app/apikey") }
+
+        engineGroup.setOnCheckedChangeListener { _, checkedId ->
+            val selected = when (checkedId) {
+                R.id.radioOpenai -> Prefs.Mode.OPENAI
+                R.id.radioOffline -> Prefs.Mode.OFFLINE
+                else -> Prefs.Mode.GEMINI
+            }
+            if (selected == currentMode) return@setOnCheckedChangeListener
+            currentMode = selected
+            Prefs.setMode(this, selected)
+            apiKeyInput.setText(Prefs.apiKey(this, selected))
+            applyKeyVisibility()
+            refreshEngineUi()
+            if (SubtitleService.isRunning) {
+                toast("바뀐 엔진은 자막을 다시 시작하면 적용됩니다")
+            }
+        }
+
+        applyKeyVisibility()
+        refreshEngineUi()
+    }
+
+    private fun radioIdFor(mode: Prefs.Mode): Int = when (mode) {
+        Prefs.Mode.GEMINI -> R.id.radioGemini
+        Prefs.Mode.OPENAI -> R.id.radioOpenai
+        Prefs.Mode.OFFLINE -> R.id.radioOffline
+    }
+
+    private fun applyKeyVisibility() {
+        apiKeyInput.inputType = if (keyVisible) {
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        } else {
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        apiKeyInput.typeface = Typeface.MONOSPACE
+        apiKeyInput.setSelection(apiKeyInput.text.length)
+        toggleKeyButton.text = if (keyVisible) "숨기기" else "보기"
+    }
+
+    private fun refreshEngineUi() {
+        val ai = currentMode.isAi
+        keyRow.visibility = if (ai) View.VISIBLE else View.GONE
+        keyHint.visibility = if (ai) View.VISIBLE else View.GONE
+        keyState.visibility = if (ai) View.VISIBLE else View.GONE
+
+        keyHint.text = when (currentMode) {
+            Prefs.Mode.GEMINI ->
+                "Gemini 키는 Google AI Studio(aistudio.google.com)에서 무료로 받을 수 있습니다. 여기를 누르면 열립니다. 키는 이 폰에만 저장됩니다."
+            Prefs.Mode.OPENAI ->
+                "OpenAI 키는 platform.openai.com에서 발급합니다(유료). Whisper로 받아쓴 뒤 GPT가 자막으로 다듬습니다. 키는 이 폰에만 저장됩니다."
+            Prefs.Mode.OFFLINE -> ""
+        }
+
+        modelInfo.text = if (ai) {
+            "AI 모드: 일본어 인식 모델(48MB)을 받지 않습니다. 소리를 2~4초 단위로 잘라 AI에 보내 번역하므로 인터넷과 API 키가 필요합니다."
+        } else {
+            "오프라인 모드: 첫 실행 때 일본어 인식 모델(약 48MB)을 한 번만 내려받습니다. 그다음부터는 인터넷 없이 동작합니다."
+        }
+        refreshKeyState()
+    }
+
+    private fun refreshKeyState() {
+        if (!currentMode.isAi) return
+        val key = apiKeyInput.text?.toString().orEmpty().trim()
+        keyState.text = when {
+            key.isEmpty() -> "⚠ API 키가 비어 있습니다"
+            key.length < 12 -> "⚠ 키가 너무 짧습니다 — 다시 확인해 주세요"
+            else -> "✅ 키 저장됨 (" + key.take(4) + "…" + key.takeLast(4) + ")"
+        }
+        keyState.setTextColor(
+            ContextCompat.getColor(this, if (key.length >= 12) R.color.ok else R.color.warn)
+        )
+    }
+
+    private fun openUrl(url: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (e: ActivityNotFoundException) {
+            toast("브라우저를 열 수 없습니다: $url")
+        }
+    }
+
+    // ------------------------------------------------------------- capture flow
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -110,6 +238,13 @@ class MainActivity : AppCompatActivity() {
             waitingForOverlayPermission = true
             toast("'다른 앱 위에 표시' 권한을 켜 주세요")
             openOverlaySettings()
+            return
+        }
+        if (currentMode.isAi && apiKeyInput.text.toString().trim().length < 12) {
+            statusText.text =
+                "${currentMode.label} 모드는 API 키가 필요합니다. 아래 '번역 엔진'에 키를 넣어 주세요."
+            toast("API 키를 먼저 넣어 주세요")
+            apiKeyInput.requestFocus()
             return
         }
         val missing = ArrayList<String>()
