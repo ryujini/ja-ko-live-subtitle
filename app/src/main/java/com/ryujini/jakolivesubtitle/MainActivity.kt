@@ -123,7 +123,8 @@ class MainActivity : AppCompatActivity() {
         // The optional AI section stays folded unless the user already chose an AI engine.
         setAdvancedOpen(currentMode.isAi, fromUser = false)
 
-        apiKeyInput.setText(Prefs.apiKey(this, currentMode))
+        // Only the user's own key is shown; the built-in one never leaves BuildConfig.
+        apiKeyInput.setText(Prefs.savedApiKey(this, currentMode))
         apiKeyInput.doAfterTextChanged { text ->
             Prefs.setApiKey(this, currentMode, text?.toString().orEmpty())
             refreshKeyState()
@@ -145,7 +146,7 @@ class MainActivity : AppCompatActivity() {
             if (selected == currentMode) return@setOnCheckedChangeListener
             currentMode = selected
             Prefs.setMode(this, selected)
-            apiKeyInput.setText(Prefs.apiKey(this, selected))
+            apiKeyInput.setText(Prefs.savedApiKey(this, selected))
             applyKeyVisibility()
             refreshEngineUi()
             if (SubtitleService.isRunning) {
@@ -195,20 +196,27 @@ class MainActivity : AppCompatActivity() {
 
         engineSummary.text = when (currentMode) {
             Prefs.Mode.OFFLINE -> "지금 엔진: 무료 오프라인 · Sherpa-ONNX SenseVoice (API 키 필요 없음)"
-            Prefs.Mode.GEMINI -> "지금 엔진: Gemini AI (내 API 키 사용)"
+            Prefs.Mode.GEMINI -> "지금 엔진: Gemini 실시간 자막 (WebSocket · 키를 비우면 내장 키 자동 사용)"
             Prefs.Mode.OPENAI -> "지금 엔진: OpenAI (내 API 키 사용)"
         }
 
         keyHint.text = when (currentMode) {
-            Prefs.Mode.GEMINI ->
+            Prefs.Mode.GEMINI -> if (Prefs.hasBuiltInKey(Prefs.Mode.GEMINI)) {
+                "비워 두면 앱에 내장된 Gemini 키로 바로 동작합니다. 내 키를 쓰고 싶으면 Google AI Studio(aistudio.google.com)에서 받아 여기에 붙여 넣으세요 — 여기를 누르면 열립니다. 입력한 키는 이 폰에만 저장됩니다."
+            } else {
                 "Gemini 키는 Google AI Studio(aistudio.google.com)에서 무료로 받을 수 있습니다. 여기를 누르면 열립니다. 키는 이 폰에만 저장됩니다."
+            }
             Prefs.Mode.OPENAI ->
                 "OpenAI 키는 platform.openai.com에서 발급합니다(유료). Whisper로 받아쓴 뒤 GPT가 자막으로 다듬습니다. 키는 이 폰에만 저장됩니다."
             Prefs.Mode.OFFLINE -> ""
         }
 
         modelInfo.text = if (ai) {
-            "AI 모드: 일본어 인식 모델을 받지 않습니다. 소리를 2~4초 단위로 잘라 AI에 보내 번역하므로 인터넷과 API 키가 필요합니다. (오프라인 엔진으로 돌아가려면 위에서 '무료 오프라인'을 고르세요.)"
+            if (currentMode == Prefs.Mode.GEMINI) {
+                "Gemini 실시간 모드: 소리를 폰에서 음성 구간만 골라 WebSocket으로 흘려보내고, 받아쓴 문장을 폰 안의 번역 모델로 한국어 자막으로 만듭니다. 처음 한 번 번역 모델을 내려받고, 그 뒤에는 인터넷과 Gemini 키만 있으면 됩니다. (오프라인 엔진으로 돌아가려면 위에서 '무료 오프라인'을 고르세요.)"
+            } else {
+                "AI 모드: 일본어 인식 모델을 받지 않습니다. 소리를 2~4초 단위로 잘라 AI에 보내 번역하므로 인터넷과 API 키가 필요합니다. (오프라인 엔진으로 돌아가려면 위에서 '무료 오프라인'을 고르세요.)"
+            }
         } else {
             val ready = ModelStore.isReady(this)
             val big = ModelStore.downloadSummary()
@@ -224,13 +232,18 @@ class MainActivity : AppCompatActivity() {
     private fun refreshKeyState() {
         if (!currentMode.isAi) return
         val key = apiKeyInput.text?.toString().orEmpty().trim()
+        val builtIn = Prefs.hasBuiltInKey(currentMode)
         keyState.text = when {
+            key.isEmpty() && builtIn -> "✅ 내장 키를 자동으로 사용합니다 (직접 넣으면 그 키를 씁니다)"
             key.isEmpty() -> "⚠ API 키가 비어 있습니다"
             key.length < 12 -> "⚠ 키가 너무 짧습니다 — 다시 확인해 주세요"
             else -> "✅ 키 저장됨 (" + key.take(4) + "…" + key.takeLast(4) + ")"
         }
         keyState.setTextColor(
-            ContextCompat.getColor(this, if (key.length >= 12) R.color.ok else R.color.warn)
+            ContextCompat.getColor(
+                this,
+                if (key.length >= 12 || (key.isEmpty() && builtIn)) R.color.ok else R.color.warn
+            )
         )
     }
 
@@ -278,7 +291,7 @@ class MainActivity : AppCompatActivity() {
             openOverlaySettings()
             return
         }
-        if (currentMode.isAi && apiKeyInput.text.toString().trim().length < 12) {
+        if (currentMode.isAi && Prefs.apiKey(this, currentMode).length < 12) {
             statusText.text =
                 "${currentMode.label} 모드는 API 키가 필요합니다. 아래 '고급 설정'에 키를 넣어 주세요."
             toast("API 키를 먼저 넣어 주세요")

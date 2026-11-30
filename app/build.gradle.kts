@@ -11,8 +11,17 @@ android {
         applicationId = "com.ryujini.jakolivesubtitle"
         minSdk = 29
         targetSdk = 34
-        versionCode = 3
-        versionName = "1.2.0"
+        versionCode = 4
+        versionName = "1.3.0"
+
+        // v1.3.0: Gemini 실시간 자막이 쓰는 Google Gemini 키.
+        // 저장소가 공개라 소스에 적지 않고, CI(GitHub Actions)의 secret 을 환경변수로 받아 심습니다.
+        // 사용자가 앱의 '고급 설정'에 자기 키를 넣으면 그 키가 우선하고, 비어 있으면 이 내장 키를 씁니다.
+        buildConfigField(
+            "String",
+            "GEMINI_API_KEY",
+            "\"" + (System.getenv("GEMINI_API_KEY") ?: "") + "\""
+        )
 
         // Phones only: keeps the bundled sherpa-onnx native libraries from bloating the APK.
         ndk {
@@ -28,6 +37,10 @@ android {
                 "proguard-rules.pro"
             )
         }
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     compileOptions {
@@ -60,4 +73,11 @@ dependencies {
 
     // On-device Japanese -> Korean translation
     implementation("com.google.mlkit:translate:17.0.3")
+
+    // Gemini Live API: a stateful WebSocket that takes 16 kHz PCM and streams text back.
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    testImplementation("junit:junit:4.13.2")
+    // Real org.json for the unit tests (the android.jar stub throws / returns defaults).
+    testImplementation("org.json:json:20240303")
 }

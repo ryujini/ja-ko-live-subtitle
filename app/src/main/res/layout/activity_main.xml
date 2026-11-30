@@ -123,7 +123,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:lineSpacingExtra="3dp"
-                android:text="기본 오프라인 엔진은 API 키 없이 폰 안에서 동작합니다. 아래에서 Gemini나 OpenAI를 고르면 클라우드 AI가 번역하며, 그때는 본인 API 키가 필요합니다. 고르지 않으면 키를 묻지 않습니다."
+                android:text="기본 오프라인 엔진은 API 키 없이 폰 안에서 동작합니다. 아래에서 Gemini나 OpenAI를 고르면 클라우드 AI가 함께 동작합니다. Gemini는 키를 비워 두면 앱에 내장된 키를 자동으로 쓰고, 내 키를 넣으면 그 키를 씁니다. OpenAI는 본인 API 키가 필요합니다."
                 android:textColor="@color/muted"
                 android:textSize="12sp" />
 
@@ -150,7 +150,7 @@
                     android:layout_height="wrap_content"
                     android:paddingTop="8dp"
                     android:paddingBottom="8dp"
-                    android:text="Gemini AI (개인 API 키)"
+                    android:text="Gemini AI 실시간 자막 (키를 비우면 내장 키)"
                     android:textColor="@color/ink"
                     android:textSize="15sp" />
 

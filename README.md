@@ -14,11 +14,13 @@ v1.2.0 부터는 **API 키가 전혀 필요 없습니다** — 폰 안에서 고
 | 엔진 | 네트워크 | 키 | 특징 |
 | --- | --- | --- | --- |
 | **무료 오프라인** (기본) | 첫 준비만 | **없음** | Sherpa-ONNX **SenseVoiceSmall int8** 인식 + Silero VAD + ML Kit 번역. 드라마 대사·BGM·구어에 강하고 전부 폰 안에서 처리 |
-| **Gemini AI** (선택) | 필요 | 본인 API 키 | `gemini-2.5-flash` 에 오디오를 직접 보내 번역 |
+| **Gemini AI 실시간** (선택) | 필요 | 내장 키 (내 키로 바꿀 수 있음) | **Gemini Live API WebSocket** 으로 영어/일본어 소리를 실시간 전사하고, 폰 안 ML Kit 번역으로 한국어 자막을 만듭니다. 말소리 구간만 올려 토큰을 아낍니다 |
 | **OpenAI** (선택) | 필요 | 본인 API 키 | Whisper 로 받아쓴 뒤 `gpt-4o-mini` 가 자막으로 다듬습니다 |
 
 Gemini / OpenAI 는 앱의 **고급 설정 (선택: 개인 AI 키)** 을 펼쳤을 때만 나옵니다. 기본값은 오프라인이므로
-앱이 키를 요구하지 않습니다. 키를 넣으면 폰의 앱 저장소(SharedPreferences)에만 저장되고 서버로 따로 보내지 않습니다.
+앱이 키를 요구하지 않습니다. Gemini 는 **키를 비워 두면 APK 에 심어진 내장 키**로 바로 동작하고,
+내 키를 붙여 넣으면 그 키가 우선합니다. 입력한 키는 폰의 앱 저장소(SharedPreferences)에만 저장되고
+서버로 따로 보내지 않습니다(내장 키는 BuildConfig 에서 읽기만 합니다).
 
 ## 어떻게 동작하나
 
@@ -28,14 +30,24 @@ Gemini / OpenAI 는 앱의 **고급 설정 (선택: 개인 AI 키)** 을 펼쳤�
    ▼
 Silero VAD (sherpa-onnx) — 배경음악 속에서도 말소리 구간만 잘라냄
    ├─ 오프라인(기본) : SenseVoiceSmall int8 인식 → ML Kit 일본어→한국어 번역
-   ├─ Gemini AI      : 에너지 VAD 로 2~4초 청크 → WAV → gemini-2.5-flash → 한국어 자막
+   ├─ Gemini AI 실시간 : 100Hz 하이패스 + Silero VAD 게이트 → 말소리 구간만 WebSocket 전송
+   │                     → gemini-3.5-transcribe-live 전사 → ML Kit 번역 → 한국어 자막
    └─ OpenAI         : 에너지 VAD 로 2~4초 청크 → WAV → whisper-1 → gpt-4o-mini → 한국어 자막
    ▼
 플로팅 패널(3줄 고정)
 ```
 
+### Gemini 실시간 모드가 토큰을 아끼는 방법
+
+- 폰 안에서 **100Hz 하이패스 필터 + Silero VAD + RMS 게이트**로 말소리 프레임만 골라냅니다.
+  배경음악·효과음·정적은 네트워크로 나가지 않습니다.
+- 말이 시작되면 **0.25초 프리롤**을 함께 보내 첫 음절이 잘리지 않게 하고, 말이 멈춘 뒤
+  **0.45초**가 지나면 `activityEnd` 로 턴을 닫아 자막이 바로 확정됩니다.
+- Live 세션은 `realtimeInputConfig.automaticActivityDetection.disabled = true` 로 열어
+  서버 VAD 가 따로 턴을 자르지 않게 합니다(중복·지연 방지).
+
 - `minSdk 29` (Android 10) — 재생 오디오 캡처(AudioPlaybackCapture) 최소 버전
-- `targetSdk 34`, `versionName 1.2.0` (`versionCode 3`)
+- `targetSdk 34`, `versionName 1.3.0` (`versionCode 4`)
 - 포그라운드 서비스 `foregroundServiceType="mediaProjection"`
 - 오프라인 엔진은 sherpa-onnx 공식 Android AAR(`app/libs/sherpa-onnx-1.13.8.aar`, arm64-v8a / armeabi-v7a)을 사용합니다.
 
@@ -60,5 +72,12 @@ GitHub Actions 가 `main` 에 push 될 때마다 debug APK 를 만들어 릴리�
 로컬 빌드:
 
 ```bash
-gradle assembleDebug
+# Gemini 실시간 자막의 내장 키를 함께 빌드할 때 (없으면 사용자가 앱에서 직접 키를 넣어야 합니다)
+GEMINI_API_KEY=... gradle assembleDebug
+```
+
+테스트:
+
+```bash
+gradle :app:testDebugUnitTest
 ```

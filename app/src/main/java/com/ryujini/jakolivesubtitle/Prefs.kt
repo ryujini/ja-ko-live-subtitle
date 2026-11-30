@@ -8,6 +8,10 @@ import android.content.Context
  *
  * The default engine is the key-free offline one — the user is never asked for an API key
  * unless they open the optional "advanced" settings themselves.
+ *
+ * v1.3.0: Gemini mode also works with the key baked into the build (CI secret). A key the
+ * user pastes in always wins; when the saved key is blank the built-in one is used, so the
+ * Gemini engine needs no setup on a phone that installed the official APK.
  */
 object Prefs {
 
@@ -35,22 +39,43 @@ object Prefs {
         sp(context).edit().putString("mode", mode.id).apply()
     }
 
+    /** Exactly what the user typed/saved. Empty when they never entered a key. */
+    fun savedApiKey(context: Context, mode: Mode): String {
+        if (mode == Mode.OFFLINE) return ""
+        return sp(context).getString(mode.id + "_key", "").orEmpty().trim()
+    }
+
+    /**
+     * The key this app was built with (GitHub Actions secret -> BuildConfig). Only Gemini has
+     * one; OpenAI keys are always the user's own.
+     */
+    fun builtInApiKey(mode: Mode): String = when (mode) {
+        Mode.GEMINI -> BuildConfig.GEMINI_API_KEY.trim()
+        else -> ""
+    }
+
+    /** Key actually used for requests: the user's own key first, then the built-in one. */
     fun apiKey(context: Context, mode: Mode): String {
         if (mode == Mode.OFFLINE) return ""
-        return sp(context).getString(mode.id + "_key", "").orEmpty()
+        val saved = savedApiKey(context, mode)
+        return saved.ifBlank { builtInApiKey(mode) }
     }
+
+    /** True when the engine can talk to its service without the user pasting anything. */
+    fun hasBuiltInKey(mode: Mode): Boolean = builtInApiKey(mode).isNotBlank()
+
+    fun hasKey(context: Context, mode: Mode): Boolean = apiKey(context, mode).isNotBlank()
 
     fun setApiKey(context: Context, mode: Mode, key: String) {
         if (mode == Mode.OFFLINE) return
         sp(context).edit().putString(mode.id + "_key", key.trim()).apply()
     }
 
-    fun hasKey(context: Context, mode: Mode): Boolean = apiKey(context, mode).isNotBlank()
-
     /**
      * v1.2.0 made the key-free engine the default. On the first launch after the update,
      * an AI engine that was left selected without a key would only block the user, so it
-     * is switched back to the offline engine once.
+     * is switched back to the offline engine once. A build with a built-in Gemini key does
+     * not need that rescue, so it is skipped there.
      */
     fun migrateToKeyFreeDefault(context: Context) {
         val store = sp(context)

@@ -26,12 +26,15 @@ import com.k2fsa.sherpa.onnx.SileroVadModelConfig
 import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.util.ArrayDeque
 import java.util.concurrent.LinkedBlockingQueue
@@ -47,9 +50,14 @@ import kotlin.math.sqrt
  *  - OFFLINE (default, no API key): Sherpa-ONNX **SenseVoiceSmall int8** recognizes the
  *    Japanese speech, cut out of the drama's sound track by the Silero VAD that ships with
  *    sherpa-onnx. ML Kit then translates ja -> ko on the phone.
- *  - GEMINI / OPENAI (optional, needs a personal API key): an energy based VAD cuts the
- *    stream into speech chunks (2.5-3.5 s of talk, flushed on ~0.5 s of silence or at 4 s),
- *    each chunk goes to the cloud as a small WAV and comes back as one Korean subtitle line.
+ *  - GEMINI (v1.3.0): a Gemini Live API WebSocket stays open while the drama plays. The
+ *    Silero VAD + a ~100 Hz high-pass gate keep music, noise and silence on the phone, and
+ *    only spoken turns are streamed as 16 kHz PCM; the finalized transcript is turned into a
+ *    Korean line on the phone. A turn is closed ~450 ms after the talking stops, so the line
+ *    appears as soon as the sentence is over.
+ *  - OPENAI (optional, needs a personal API key): an energy based VAD cuts the stream into
+ *    speech chunks (2.5-3.5 s of talk, flushed on ~0.5 s of silence or at 4 s), each chunk
+ *    goes to the cloud as a small WAV and comes back as one Korean subtitle line.
  */
 class CaptionEngine(private val context: Context) {
 
@@ -66,6 +74,19 @@ class CaptionEngine(private val context: Context) {
     private var job: Job? = null
     private var aiWorker: Job? = null
     private var offlineWorker: Job? = null
+    private var liveWorker: Job? = null
+
+    // Gemini Live state
+    private var liveClient: GeminiLiveClient? = null
+    private var liveVad: Vad? = null
+    private var liveGate: SpeechGate? = null
+    private var liveProfile: GeminiLiveProtocol.Profile = GeminiLiveProtocol.Profile.TRANSCRIBE
+    private val liveEvents = LinkedBlockingQueue<GeminiLiveProtocol.Event>(64)
+    private val liveTranslators = java.util.concurrent.ConcurrentHashMap<String, Translator>()
+    private val liveSubtitle = StringBuilder()
+
+    @Volatile
+    private var lastLiveSource = ""
 
     private var mode: Prefs.Mode = Prefs.Mode.OFFLINE
 
@@ -127,6 +148,11 @@ class CaptionEngine(private val context: Context) {
                     postStatus("듣는 중 · 오프라인 (SenseVoice) — 일본어 소리를 재생하세요")
                     startOfflineWorker()
                     listenOffline()
+                } else if (mode == Prefs.Mode.GEMINI) {
+                    if (!prepareGeminiLive()) return@launch
+                    postStatus("듣는 중 · Gemini 실시간 — 영어/일본어 소리를 재생하세요")
+                    startLiveWorker()
+                    listenLive()
                 } else {
                     postStatus("듣는 중 · ${mode.label} — 일본어 소리를 재생하세요")
                     startAiWorker()
@@ -166,6 +192,11 @@ class CaptionEngine(private val context: Context) {
         aiWorker = null
         offlineWorker?.cancel()
         offlineWorker = null
+        liveWorker?.cancel()
+        liveWorker = null
+        liveGate?.reset()
+        closeLive()
+        liveEvents.clear()
         chunkQueue.clear()
         segmentQueue.clear()
         releaseAudio()
@@ -188,6 +219,22 @@ class CaptionEngine(private val context: Context) {
             Log.w(TAG, "vad release", e)
         }
         vad = null
+        try {
+            liveVad?.release()
+        } catch (e: Exception) {
+            Log.w(TAG, "live vad release", e)
+        }
+        liveVad = null
+        liveGate = null
+        for (client in liveTranslators.values) {
+            try {
+                client.close()
+            } catch (e: Exception) {
+                Log.w(TAG, "live translator close", e)
+            }
+        }
+        liveTranslators.clear()
+        closeLive()
         try {
             translator?.close()
         } catch (e: Exception) {
@@ -703,6 +750,407 @@ class CaptionEngine(private val context: Context) {
         }
     }
 
+    // ------------------------------------------------------------------ gemini live
+
+    /** One-time setup of the live engine: speech gate, on-phone translators, WebSocket. */
+    private suspend fun prepareGeminiLive(): Boolean {
+        postStatus("Gemini 실시간 자막 준비 중…")
+        prepareLiveGate()
+        if (!active) return false
+        prepareLiveTranslators()
+        if (!active) return false
+        val error = openLiveSession()
+        if (error != null) {
+            if (!active) return false
+            Log.w(TAG, "gemini live setup failed: $error")
+            postStatus("⚠ Gemini 연결 실패: $error")
+            if (isAuthError(error)) {
+                stopInternal("Gemini API 키를 확인해 주세요")
+            } else {
+                stopInternal("Gemini에 연결하지 못했습니다")
+            }
+            return false
+        }
+        return active
+    }
+
+    /**
+     * The Silero VAD that decides which 32 ms frames are speech. Only the small VAD model is
+     * needed here (it ships inside the APK), not the 239 MB recognizer.
+     */
+    private fun prepareLiveGate() {
+        if (liveGate != null) return
+        val path = ModelStore.ensureVadModel(context)
+        val engine = if (path != null) {
+            try {
+                Vad(
+                    config = VadModelConfig(
+                        sileroVadModelConfig = SileroVadModelConfig(
+                            model = path.absolutePath,
+                            threshold = 0.45f,
+                            // The gate measures its own ~450 ms hangover; keep the model's own
+                            // silence window short so the two do not add up.
+                            minSilenceDuration = 0.1f,
+                            minSpeechDuration = 0.15f,
+                            windowSize = 512,
+                            maxSpeechDuration = 30f
+                        ),
+                        sampleRate = SAMPLE_RATE,
+                        numThreads = 1,
+                        provider = "cpu",
+                        debug = false
+                    )
+                )
+            } catch (e: Throwable) {
+                Log.w(TAG, "live silero vad unavailable, falling back to the energy gate", e)
+                null
+            }
+        } else {
+            Log.w(TAG, "vad model missing, falling back to the energy gate")
+            null
+        }
+        liveVad = engine
+        liveGate = if (engine != null) {
+            SpeechGate(
+                detector = object : SpeechGate.FrameSpeechDetector {
+                    override fun isSpeech(frame: FloatArray): Boolean {
+                        engine.acceptWaveform(frame)
+                        return engine.isSpeechDetected()
+                    }
+
+                    override fun reset() {
+                        try {
+                            engine.reset()
+                        } catch (e: Exception) {
+                            Log.w(TAG, "live vad reset", e)
+                        }
+                    }
+                }
+            )
+        } else {
+            SpeechGate.energyOnly()
+        }
+    }
+
+    /**
+     * The Live transcription model answers in the spoken language, so the Korean line is made
+     * on the phone: ML Kit ja->ko and en->ko (one-time model download each).
+     */
+    private fun prepareLiveTranslators() {
+        postStatus("번역 모델 확인 중…")
+        if (liveTranslators[TranslateLanguage.JAPANESE] == null) {
+            ensureTranslator(TranslateLanguage.JAPANESE)
+                ?.let { liveTranslators[TranslateLanguage.JAPANESE] = it }
+        }
+        if (liveTranslators[TranslateLanguage.ENGLISH] == null) {
+            ensureTranslator(TranslateLanguage.ENGLISH)
+                ?.let { liveTranslators[TranslateLanguage.ENGLISH] = it }
+        }
+    }
+
+    private fun ensureTranslator(language: String): Translator? {
+        val client = Translation.getClient(
+            TranslatorOptions.Builder()
+                .setSourceLanguage(language)
+                .setTargetLanguage(TranslateLanguage.KOREAN)
+                .build()
+        )
+        return try {
+            Tasks.await(client.downloadModelIfNeeded(DownloadConditions.Builder().build()))
+            client
+        } catch (e: Exception) {
+            Log.w(TAG, "translator $language unavailable", e)
+            client.close()
+            null
+        }
+    }
+
+    /**
+     * Opens a live session, preferring the streaming transcription model and falling back to
+     * the conversational subtitle model (which answers with spoken Korean + its transcript).
+     * Returns null when ready, or the failure text.
+     */
+    private suspend fun openLiveSession(): String? {
+        val key = Prefs.apiKey(context, Prefs.Mode.GEMINI)
+        if (key.isBlank()) return "API 키가 없습니다"
+        val candidates = if (liveProfile == GeminiLiveProtocol.Profile.SUBTITLE_AGENT) {
+            listOf(GeminiLiveProtocol.Profile.SUBTITLE_AGENT)
+        } else {
+            listOf(GeminiLiveProtocol.Profile.TRANSCRIBE, GeminiLiveProtocol.Profile.SUBTITLE_AGENT)
+        }
+
+        var lastError = "연결 시간 초과"
+        for (profile in candidates) {
+            if (!active) return "중지됨"
+            val error = tryOpenSession(key, profile)
+            if (error == null) {
+                liveProfile = profile
+                Log.i(TAG, "live session ready on ${profile.model}")
+                return null
+            }
+            lastError = error
+            Log.w(TAG, "live setup failed on ${profile.model}: $error")
+            if (isAuthError(error)) return error
+        }
+        return lastError
+    }
+
+    private suspend fun tryOpenSession(
+        key: String,
+        profile: GeminiLiveProtocol.Profile
+    ): String? {
+        val ready = CompletableDeferred<String?>()
+        val client = GeminiLiveClient(key, profile, object : GeminiLiveClient.Listener {
+            override fun onReady() {
+                if (!ready.isCompleted) ready.complete(null)
+            }
+
+            override fun onEvent(event: GeminiLiveProtocol.Event) {
+                when (event) {
+                    is GeminiLiveProtocol.Event.Failure -> {
+                        if (!ready.isCompleted) {
+                            ready.complete("${event.code} ${event.message}".trim())
+                        } else {
+                            postStatus("⚠ ${event.message}")
+                        }
+                    }
+
+                    is GeminiLiveProtocol.Event.GoAway -> {
+                        if (!ready.isCompleted) ready.complete("세션이 종료되었습니다")
+                    }
+
+                    else -> {
+                        if (!liveEvents.offer(event)) {
+                            liveEvents.poll()
+                            liveEvents.offer(event)
+                        }
+                    }
+                }
+            }
+
+            override fun onClosed(reason: String) {
+                if (!ready.isCompleted) ready.complete(reason.ifBlank { "연결이 닫혔습니다" })
+            }
+
+            override fun onFailure(message: String) {
+                if (!ready.isCompleted) ready.complete(message)
+            }
+        })
+        liveClient = client
+        client.connect()
+
+        val error = withTimeoutOrNull(LIVE_SETUP_TIMEOUT_MS) { ready.await() }
+            ?: "연결 시간 초과".also { client.close() }
+        if (error != null) {
+            client.close()
+            if (liveClient === client) liveClient = null
+        }
+        return error
+    }
+
+    /** Capture loop of the live engine: gate -> activityStart/audio/activityEnd. */
+    private suspend fun listenLive() {
+        val rec = audioRecord ?: return
+        val gate = liveGate ?: return
+        val raw = ShortArray(BLOCK_SAMPLES * sampleFactor)
+        val mono = ShortArray(BLOCK_SAMPLES)
+        val batch = ByteArrayOutputStream()
+
+        while (active) {
+            val client = liveClient
+            if (client == null || client.isClosed || !client.isReady) {
+                for (event in gate.flush()) applyGateEvent(event, batch)
+                flushLiveBatch(batch, force = true)
+                if (!reconnectLive()) return
+                continue
+            }
+
+            val count = readBlock(rec, raw, mono)
+            if (count < 0) break
+            if (count == 0) continue
+            if (paused) {
+                for (event in gate.flush()) applyGateEvent(event, batch)
+                flushLiveBatch(batch, force = true)
+                continue
+            }
+
+            for (event in gate.accept(mono, count)) applyGateEvent(event, batch)
+            flushLiveBatch(batch)
+        }
+
+        for (event in gate.flush()) applyGateEvent(event, batch)
+        flushLiveBatch(batch, force = true)
+    }
+
+    private fun applyGateEvent(event: SpeechGate.Event, batch: ByteArrayOutputStream) {
+        when (event) {
+            is SpeechGate.Event.TurnStart -> {
+                batch.reset()
+                liveClient?.startTurn()
+            }
+
+            is SpeechGate.Event.Audio -> batch.write(pcmBytes(event.pcm, event.pcm.size))
+
+            is SpeechGate.Event.TurnEnd -> {
+                flushLiveBatch(batch, force = true)
+                liveClient?.endTurn()
+            }
+        }
+    }
+
+    /** ~100 ms of audio per WebSocket message, as the Live API asks for. */
+    private fun flushLiveBatch(batch: ByteArrayOutputStream, force: Boolean = false) {
+        if (batch.size() == 0) return
+        if (!force && batch.size() < LIVE_BATCH_BYTES) return
+        val pcm = batch.toByteArray()
+        batch.reset()
+        if (liveClient?.sendAudio(pcm) != true) {
+            // Socket went away between two frames; the loop reconnects and the turn is dropped.
+            Log.w(TAG, "live audio dropped (socket not ready)")
+        }
+    }
+
+    private suspend fun reconnectLive(): Boolean {
+        var attempt = 0
+        while (active && attempt < LIVE_RECONNECT_ATTEMPTS) {
+            attempt++
+            postStatus("Gemini 연결이 끊겨 다시 연결하는 중… ($attempt)")
+            val error = openLiveSession()
+            if (error == null) {
+                postStatus("듣는 중 · Gemini 실시간 — 영어/일본어 소리를 재생하세요")
+                return true
+            }
+            if (isAuthError(error)) {
+                postStatus("⚠ Gemini API 키가 올바르지 않습니다")
+                stopInternal("Gemini API 키를 확인해 주세요")
+                return false
+            }
+            delay(1000L * attempt)
+        }
+        if (!active) return false
+        postStatus("⚠ Gemini 다시 연결에 실패했습니다")
+        stopInternal("Gemini 연결이 끊겼습니다")
+        return false
+    }
+
+    private fun startLiveWorker() {
+        if (liveWorker != null) return
+        liveWorker = scope.launch {
+            while (isActive) {
+                val event: GeminiLiveProtocol.Event? = try {
+                    liveEvents.poll(200, TimeUnit.MILLISECONDS)
+                } catch (e: InterruptedException) {
+                    break
+                }
+                if (event == null) continue
+                if (!active) break
+                when (event) {
+                    is GeminiLiveProtocol.Event.Transcript -> onLiveTranscript(event.text)
+                    is GeminiLiveProtocol.Event.ModelText -> onLiveModelText(event.text)
+                    is GeminiLiveProtocol.Event.TurnComplete -> commitLiveSubtitle()
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    /** A finalized transcript in English or Japanese: translate it and show it as a line. */
+    private fun onLiveTranscript(raw: String) {
+        val source = cleanSource(raw)
+        if (source.isEmpty()) return
+        if (source == lastLiveSource) return
+        lastLiveSource = source
+
+        val korean = translateLive(source)
+        if (korean.isBlank()) return
+        addLine(korean)
+        postLines(currentLines(null))
+    }
+
+    /** Text the model itself produced (the subtitle-agent profile writes Korean directly). */
+    private fun onLiveModelText(text: String) {
+        if (!koreanPattern.containsMatchIn(text)) {
+            // A non-Korean model turn: treat it like a transcript instead.
+            onLiveTranscript(text)
+            return
+        }
+        synchronized(liveSubtitle) {
+            val piece = text.trim()
+            val current = liveSubtitle.toString()
+            when {
+                current.isEmpty() -> liveSubtitle.append(piece)
+                // A cumulative transcript replaces what we already have.
+                piece.startsWith(current) -> {
+                    liveSubtitle.setLength(0)
+                    liveSubtitle.append(piece)
+                }
+                // The same tail repeated: nothing new.
+                current.endsWith(piece) -> Unit
+                // Otherwise it is the next piece of a streamed answer.
+                liveSubtitle.length < 200 -> liveSubtitle.append(' ').append(piece)
+            }
+            postLines(currentLines(liveSubtitle.toString().take(160)))
+        }
+    }
+
+    private fun commitLiveSubtitle() {
+        val text = synchronized(liveSubtitle) {
+            val value = liveSubtitle.toString()
+            liveSubtitle.setLength(0)
+            value
+        }
+        if (text.isBlank()) return
+        addLine(text)
+        postLines(currentLines(null))
+    }
+
+    private fun translateLive(source: String): String {
+        val language = detectSourceLanguage(source)
+        val client = liveTranslators[language]
+            ?: liveTranslators.values.firstOrNull()
+            ?: return ""
+        return try {
+            Tasks.await(client.translate(source)).trim()
+        } catch (e: Exception) {
+            Log.w(TAG, "live translate failed", e)
+            ""
+        }
+    }
+
+    private fun detectSourceLanguage(text: String): String = when {
+        kanaPattern.containsMatchIn(text) -> TranslateLanguage.JAPANESE
+        latinPattern.containsMatchIn(text) -> TranslateLanguage.ENGLISH
+        // Kanji only: in this app that is Japanese dialogue, never Chinese.
+        else -> TranslateLanguage.JAPANESE
+    }
+
+    private fun cleanSource(raw: String): String {
+        if (raw.isBlank()) return ""
+        var text = tagPattern.replace(raw, " ")
+        text = text.replace(Regex("\\s+"), " ").trim()
+        text = text.trim('。', '、', ',', '.', ' ', '\n')
+        if (text.length < 2) return ""
+        if (bracketsOnly.matches(text)) return ""
+        if (!japanesePattern.containsMatchIn(text) && !latinPattern.containsMatchIn(text)) return ""
+        return text.take(200)
+    }
+
+    private fun closeLive() {
+        try {
+            liveClient?.close()
+        } catch (e: Exception) {
+            Log.w(TAG, "live client close", e)
+        }
+        liveClient = null
+    }
+
+    private fun isAuthError(message: String): Boolean {
+        val text = message.lowercase()
+        return text.contains("api key") || text.contains("api_key") ||
+            text.contains("403") || text.contains("401") ||
+            text.contains("permission_denied") || text.contains("unauthenticated")
+    }
+
     // ------------------------------------------------------------------ helpers
 
     private fun addLine(korean: String) {
@@ -775,6 +1223,9 @@ class CaptionEngine(private val context: Context) {
         paused = false
         chunkQueue.clear()
         segmentQueue.clear()
+        liveEvents.clear()
+        liveGate?.reset()
+        closeLive()
         releaseAudio()
         job?.cancel()
         job = null
@@ -782,6 +1233,8 @@ class CaptionEngine(private val context: Context) {
         aiWorker = null
         offlineWorker?.cancel()
         offlineWorker = null
+        liveWorker?.cancel()
+        liveWorker = null
         postStopped(reason)
     }
 
@@ -832,8 +1285,15 @@ class CaptionEngine(private val context: Context) {
         private const val MIN_RMS = 320.0
         private const val NOISE_FACTOR = 2.2
 
+        /** Gemini Live: how long setup may take, audio per message, reconnect attempts. */
+        private const val LIVE_SETUP_TIMEOUT_MS = 12_000L
+        private const val LIVE_BATCH_BYTES = 3_200 // 100 ms of 16 kHz 16-bit mono
+        private const val LIVE_RECONNECT_ATTEMPTS = 4
+
         private val tagPattern = Regex("<\\|[^|]*\\|>")
         private val japanesePattern = Regex("[\\u3040-\\u30ff\\u4e00-\\u9fff]")
+        private val kanaPattern = Regex("[\\u3040-\\u30ff]")
+        private val latinPattern = Regex("[A-Za-z]")
         private val koreanPattern = Regex("[가-힣]")
         private val bracketsOnly = Regex("^[\\[\\(（【].*[\\]\\)）】]$")
     }

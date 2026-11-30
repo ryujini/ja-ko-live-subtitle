@@ -45,6 +45,23 @@ object ModelStore {
 
     fun vadPath(context: Context): File = File(modelDir(context), VAD_FILE)
 
+    /**
+     * Only the small Silero VAD model (bundled in the APK, ≈630 KB), for the Gemini live
+     * engine: it needs speech detection but not the 239 MB recognizer.
+     */
+    fun ensureVadModel(context: Context): File? {
+        val dir = modelDir(context)
+        if (!dir.isDirectory && !dir.mkdirs()) {
+            Log.e(TAG, "cannot create model dir $dir")
+            return null
+        }
+        if (!copyAsset(context, VAD_ASSET, vadPath(context))) {
+            Log.e(TAG, "cannot prepare VAD model")
+            return null
+        }
+        return vadPath(context)
+    }
+
     /** True once the big model and the token table are completely on the phone. */
     fun isReady(context: Context): Boolean {
         val model = modelPath(context)
