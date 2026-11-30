@@ -10,6 +10,7 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.common.model.DownloadConditions
@@ -29,6 +30,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
@@ -47,9 +49,10 @@ import kotlin.math.sqrt
  * Korean subtitle lines.
  *
  * Two families of engines:
- *  - OFFLINE (default, no API key): Sherpa-ONNX **SenseVoiceSmall int8** recognizes the
- *    Japanese speech, cut out of the drama's sound track by the Silero VAD that ships with
- *    sherpa-onnx. ML Kit then translates ja -> ko on the phone.
+ *  - OFFLINE (default, no API key): Android's own [SpeechRecognizer] (or, when it cannot take
+ *    the captured audio, the bundled **SenseVoiceSmall int8** recognizer with the Silero VAD)
+ *    plus ML Kit translation on the phone. v1.3.2 also reads the `지니 AI 허브` status so the
+ *    shared Gemma model is reported and can be connected later.
  *  - GEMINI (v1.3.0): a Gemini Live API WebSocket stays open while the drama plays. The
  *    Silero VAD + a ~100 Hz high-pass gate keep music, noise and silence on the phone, and
  *    only spoken turns are streamed as 16 kHz PCM; the finalized transcript is turned into a
@@ -86,6 +89,16 @@ class CaptionEngine(private val context: Context) {
     private val liveTranslators = java.util.concurrent.ConcurrentHashMap<String, Translator>()
     private val liveSubtitle = StringBuilder()
 
+    // v1.3.2: WebSocket 을 먼저 붙이고, ML Kit 번역 모델은 뒤에서 조용히 준비합니다.
+    // 번역 준비가 끝나기 전에 들어온 문장은 [finalRequests] 에 쌓였다가 준비되는 대로 번역됩니다.
+    @Volatile
+    private var translatorsReady = CompletableDeferred<Unit>()
+    private var translatorsJob: Job? = null
+    private val finalRequests =
+        kotlinx.coroutines.channels.Channel<String>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+    private var translateWorker: Job? = null
+    private var partialWorker: Job? = null
+
     // v1.3.1: 자막 지연 줄이기 — 말하는 중인 문장(interim transcript)도 번역해 바로 보여 줍니다.
     private val livePartialGate = PartialSubtitleGate()
     private val partialRequests = kotlinx.coroutines.channels.Channel<Pair<Int, String>>(
@@ -96,6 +109,13 @@ class CaptionEngine(private val context: Context) {
     private val translateLock = Any()
     @Volatile
     private var lastLiveSource = ""
+
+    // v1.3.2 온디바이스: 안드로이드 SpeechRecognizer 로 재생 소리를 바로 받아씁니다.
+    private var speechEngine: AndroidSpeechEngine? = null
+    @Volatile
+    private var speechUnavailableReason = ""
+    @Volatile
+    private var liveConnectMs = 0L
 
     private var mode: Prefs.Mode = Prefs.Mode.OFFLINE
 
@@ -143,6 +163,9 @@ class CaptionEngine(private val context: Context) {
         paused = false
         synchronized(lines) { lines.clear() }
         lastJapanese = ""
+        lastLiveSource = ""
+        speechUnavailableReason = ""
+        liveConnectMs = 0L
         postLines(emptyList())
 
         job = scope.launch {
@@ -152,14 +175,9 @@ class CaptionEngine(private val context: Context) {
                 startCapture(resultCode, data)
                 if (!active) return@launch
                 if (mode == Prefs.Mode.OFFLINE) {
-                    prepareOffline()
-                    if (!active) return@launch
-                    postStatus("듣는 중 · 오프라인 (SenseVoice) — 일본어 소리를 재생하세요")
-                    startOfflineWorker()
-                    listenOffline()
+                    runOffline()
                 } else if (mode == Prefs.Mode.GEMINI) {
                     if (!prepareGeminiLive()) return@launch
-                    postStatus("듣는 중 · Gemini 실시간 — 영어/일본어 소리를 재생하세요")
                     startLiveWorker()
                     listenLive()
                 } else {
@@ -190,8 +208,9 @@ class CaptionEngine(private val context: Context) {
         paused = false
         postStatus(
             when (mode) {
-                Prefs.Mode.OFFLINE -> "듣는 중 · 오프라인 (SenseVoice) — 일본어 소리를 재생하세요"
-                Prefs.Mode.GEMINI -> "듣는 중 · Gemini 실시간 — 영어/일본어 소리를 재생하세요"
+                Prefs.Mode.OFFLINE -> "듣는 중 · 온디바이스 — 소리를 재생하세요"
+                Prefs.Mode.GEMINI ->
+                    "듣는 중 · Gemini 실시간 (연결 ${liveConnectMs}ms) — 영어/일본어 소리를 재생하세요"
                 Prefs.Mode.OPENAI -> "듣는 중 · ${mode.label} — 일본어 소리를 재생하세요"
             }
         )
@@ -209,6 +228,18 @@ class CaptionEngine(private val context: Context) {
         offlineWorker = null
         liveWorker?.cancel()
         liveWorker = null
+        translateWorker?.cancel()
+        translateWorker = null
+        partialWorker?.cancel()
+        partialWorker = null
+        translatorsJob?.cancel()
+        translatorsJob = null
+        try {
+            speechEngine?.stop()
+        } catch (e: Exception) {
+            Log.w(TAG, "speech engine stop", e)
+        }
+        speechEngine = null
         liveGate?.reset()
         closeLive()
         liveEvents.clear()
@@ -222,6 +253,8 @@ class CaptionEngine(private val context: Context) {
     /** Called once the service goes away. */
     fun release() {
         stop()
+        translatorsJob?.cancel()
+        translatorsJob = null
         try {
             recognizer?.release()
         } catch (e: Exception) {
@@ -340,6 +373,128 @@ class CaptionEngine(private val context: Context) {
             }
             translator = client
         }
+    }
+
+    // ------------------------------------------------------------------ on-device engine
+
+    /**
+     * v1.3.2 offline mode. Two ways to hear the drama, both free and with no API key:
+     *
+     *  1. Android's own [SpeechRecognizer], fed with the captured playback audio and followed
+     *     by an ML Kit on-device translation (default: a light start, no 239 MB download).
+     *  2. The bundled SenseVoice/Silero engine, which downloads its model once and keeps
+     *     working with no internet at all.
+     *
+     * If the phone's recognizer cannot take an audio source, has no Japanese model or is not
+     * present, the session switches to (2) by itself instead of leaving the user without
+     * subtitles; the reason is shown in the status line.
+     */
+    private suspend fun runOffline() {
+        val hubNote = hubStatusNote()
+        if (Prefs.offlineBackend(context) == Prefs.OfflineBackend.SPEECH) {
+            val ran = runSpeechRecognizer(hubNote)
+            if (!active || ran) return
+            postStatus(
+                "안드로이드 음성인식을 쓸 수 없어 내장 SenseVoice 로 전환합니다" +
+                    (if (speechUnavailableReason.isBlank()) "" else " — $speechUnavailableReason")
+            )
+        }
+        prepareOffline()
+        if (!active) return
+        postStatus("듣는 중 · 온디바이스 (SenseVoice) — 일본어 소리를 재생하세요$hubNote")
+        startOfflineWorker()
+        listenOffline()
+    }
+
+    /** One short phrase about the shared hub model, appended to the listening status. */
+    private fun hubStatusNote(): String {
+        val hub = JiniAiHub.status(context)
+        return when {
+            hub.ready -> " · 지니 AI 허브 모델 연결 가능"
+            hub.installed -> " · 지니 AI 허브 모델 준비 전"
+            else -> ""
+        }
+    }
+
+    /**
+     * Feeds the captured playback audio into Android's SpeechRecognizer.
+     *
+     * @return true when the recognizer ran until the user stopped (or the capture ended),
+     *         false when it could not be used and the caller should fall back.
+     */
+    private suspend fun runSpeechRecognizer(hubNote: String): Boolean {
+        val rec = audioRecord ?: return false
+        speechUnavailableReason = ""
+        // The Korean line still comes from ML Kit; warm the translators in the background.
+        startTranslatorsAsync()
+
+        val engine = AndroidSpeechEngine(
+            context,
+            object : AndroidSpeechEngine.Listener {
+                override fun onReady() {
+                    postStatus(
+                        "듣는 중 · 온디바이스 (안드로이드 음성인식 + ML Kit 번역)" +
+                            " — 일본어 소리를 재생하세요$hubNote"
+                    )
+                }
+
+                override fun onPartial(text: String) {
+                    onSpeechPartial(text)
+                }
+
+                override fun onFinal(text: String) {
+                    onSpeechFinal(text)
+                }
+
+                override fun onUnavailable(reason: String) {
+                    if (speechUnavailableReason.isBlank()) speechUnavailableReason = reason
+                    Log.w(TAG, "android speech recognizer unavailable: $reason")
+                }
+            }
+        )
+        speechEngine = engine
+        if (!engine.start()) {
+            speechEngine = null
+            return false
+        }
+        postStatus("듣는 중 · 온디바이스 음성인식을 시작하는 중…")
+        startTranslateWorker()
+        startPartialWorker()
+
+        val raw = ShortArray(BLOCK_SAMPLES * sampleFactor)
+        val mono = ShortArray(BLOCK_SAMPLES)
+        while (active && speechUnavailableReason.isBlank()) {
+            val count = readBlock(rec, raw, mono)
+            if (count < 0) break
+            if (count == 0) continue
+            if (paused) continue
+            engine.feed(pcmBytes(mono, count))
+        }
+        engine.stop()
+        if (speechEngine === engine) speechEngine = null
+        return active && speechUnavailableReason.isBlank()
+    }
+
+    /** A Japanese sentence the phone's recognizer is still writing: draw its Korean early. */
+    private fun onSpeechPartial(raw: String) {
+        val cleaned = cleanSource(raw)
+        if (cleaned.isEmpty()) return
+        val source = PartialSubtitleGate.dropPreviouslyHeard(cleaned, lastLiveSource)
+        if (source.isEmpty()) return
+        val due = livePartialGate.accept(source, SystemClock.elapsedRealtime()) ?: return
+        partialRequests.trySend(liveTurnId to due)
+    }
+
+    /** A finished sentence: queue it for translation (the model may still be preparing). */
+    private fun onSpeechFinal(raw: String) {
+        val source = cleanSource(raw)
+        if (source.isEmpty()) return
+        if (source == lastLiveSource) return
+        lastLiveSource = source
+        liveTurnId++
+        livePartialGate.reset()
+        startTranslateWorker()
+        finalRequests.trySend(source)
     }
 
     // ------------------------------------------------------------------ capture
@@ -767,15 +922,51 @@ class CaptionEngine(private val context: Context) {
 
     // ------------------------------------------------------------------ gemini live
 
-    /** One-time setup of the live engine: speech gate, on-phone translators, WebSocket. */
+    /**
+     * v1.3.2: the WebSocket goes first.
+     *
+     * v1.3.1 opened the session only after the ML Kit translation models had been checked and
+     * downloaded, so the app sat on "번역 모델 확인 중…" for as long as that took. Now the
+     * connection is started in parallel with the local gate, the translation models are warmed
+     * up in the background, and the status line shows how fast the session came up.
+     */
     private suspend fun prepareGeminiLive(): Boolean {
-        postStatus("Gemini 실시간 자막 준비 중…")
+        if (Prefs.apiKey(context, Prefs.Mode.GEMINI).isBlank()) {
+            postStatus("Gemini 키가 없습니다 — 고급 설정에 키를 넣거나 내장 키가 있는 APK 를 설치해 주세요")
+            return false
+        }
+        val started = SystemClock.elapsedRealtime()
+        postStatus("Gemini 실시간 연결 중…")
+
+        // 1) WebSocket 먼저: 게이트나 번역 모델을 기다리지 않습니다.
+        val sessionReady = CompletableDeferred<String?>()
+        scope.launch {
+            val result = try {
+                openLiveSession()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e.message ?: "연결 오류"
+            }
+            if (!sessionReady.isCompleted) sessionReady.complete(result)
+        }
+
+        // 2) 그 사이 로컬 준비 — VAD 게이트(APK 에 들어 있음)와 번역 모델 대기 작업.
         prepareLiveGate()
-        if (!active) return false
-        prepareLiveTranslators()
-        if (!active) return false
-        val error = openLiveSession()
+        startTranslatorsAsync()
+
+        // null 은 성공, 문자열은 실패 이유. 시간 초과는 완료되지 않은 채 남습니다.
+        val outcome: String? = withTimeoutOrNull(LIVE_SETUP_TIMEOUT_MS + 2_000L) {
+            sessionReady.await()
+        }
+        val error: String? = when {
+            outcome != null -> outcome
+            sessionReady.isCompleted -> null
+            else -> "연결 시간 초과"
+        }
+
         if (error != null) {
+            closeLive()
             if (!active) return false
             Log.w(TAG, "gemini live setup failed: $error")
             postStatus("⚠ Gemini 연결 실패: $error")
@@ -786,8 +977,25 @@ class CaptionEngine(private val context: Context) {
             }
             return false
         }
+
+        liveConnectMs = SystemClock.elapsedRealtime() - started
+        Log.i(TAG, "gemini live connected in ${liveConnectMs}ms on ${liveProfile.model}")
+        postStatus(
+            "듣는 중 · Gemini 실시간 (연결 ${liveConnectMs}ms)" + translatorsNote() +
+                " — 영어/일본어 소리를 재생하세요"
+        )
         return active
     }
+
+    /** " · 번역 모델 준비 중" until both ML Kit models are on the phone. */
+    private fun translatorsNote(): String =
+        if (liveTranslators[TranslateLanguage.JAPANESE] != null &&
+            liveTranslators[TranslateLanguage.ENGLISH] != null
+        ) {
+            ""
+        } else {
+            " · 번역 모델은 뒤에서 준비 중"
+        }
 
     /**
      * The Silero VAD that decides which 32 ms frames are speech. Only the small VAD model is
@@ -849,17 +1057,50 @@ class CaptionEngine(private val context: Context) {
 
     /**
      * The Live transcription model answers in the spoken language, so the Korean line is made
-     * on the phone: ML Kit ja->ko and en->ko (one-time model download each).
+     * on the phone by ML Kit ja->ko and en->ko. v1.3.2 downloads them in the background: the
+     * connection never waits for them, and [translateAwait] waits only when a line needs one.
      */
-    private fun prepareLiveTranslators() {
-        postStatus("번역 모델 확인 중…")
-        if (liveTranslators[TranslateLanguage.JAPANESE] == null) {
-            ensureTranslator(TranslateLanguage.JAPANESE)
-                ?.let { liveTranslators[TranslateLanguage.JAPANESE] = it }
+    private fun startTranslatorsAsync() {
+        val ready = CompletableDeferred<Unit>()
+        translatorsReady = ready
+        translatorsJob?.cancel()
+        translatorsJob = scope.launch {
+            try {
+                if (liveTranslators[TranslateLanguage.JAPANESE] == null) {
+                    ensureTranslator(TranslateLanguage.JAPANESE)
+                        ?.let { liveTranslators[TranslateLanguage.JAPANESE] = it }
+                }
+                if (active && liveTranslators[TranslateLanguage.ENGLISH] == null) {
+                    ensureTranslator(TranslateLanguage.ENGLISH)
+                        ?.let { liveTranslators[TranslateLanguage.ENGLISH] = it }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "translation models not ready", e)
+            } finally {
+                if (!ready.isCompleted) ready.complete(Unit)
+            }
+            if (active && mode == Prefs.Mode.GEMINI) {
+                postStatus(
+                    "듣는 중 · Gemini 실시간 (연결 ${liveConnectMs}ms) — 영어/일본어 소리를 재생하세요"
+                )
+            }
         }
-        if (liveTranslators[TranslateLanguage.ENGLISH] == null) {
-            ensureTranslator(TranslateLanguage.ENGLISH)
-                ?.let { liveTranslators[TranslateLanguage.ENGLISH] = it }
+    }
+
+    /** Translates finished lines in order, on its own coroutine, so capture is never blocked. */
+    private fun startTranslateWorker() {
+        if (translateWorker != null) return
+        translateWorker = scope.launch {
+            for (source in finalRequests) {
+                if (!active) break
+                if (source.isBlank()) continue
+                val korean = translateAwait(source)
+                if (korean.isBlank() || !active) continue
+                addLine(korean)
+                postLines(currentLines(null))
+            }
         }
     }
 
@@ -1053,10 +1294,9 @@ class CaptionEngine(private val context: Context) {
 
     private fun startLiveWorker() {
         if (liveWorker != null) return
+        startTranslateWorker()
+        startPartialWorker()
         liveWorker = scope.launch {
-            // Interim lines are translated on their own coroutine so a translation in flight
-            // never holds back the final transcript behind it.
-            launch { consumePartialRequests() }
             while (isActive) {
                 val event: GeminiLiveProtocol.Event? = try {
                     liveEvents.poll(200, TimeUnit.MILLISECONDS)
@@ -1096,14 +1336,14 @@ class CaptionEngine(private val context: Context) {
         for ((turn, source) in partialRequests) {
             if (!active) break
             if (turn != liveTurnId) continue          // final line already replaced it
-            val korean = translateLive(source)
+            val korean = translateAwait(source)
             if (korean.isBlank() || !active) continue
             if (turn != liveTurnId) continue
             postLines(currentLines(korean))
         }
     }
 
-    /** A finalized transcript in English or Japanese: translate it and show it as a line. */
+    /** A finalized transcript in English or Japanese: queue it for translation. */
     private fun onLiveTranscript(raw: String) {
         val source = cleanSource(raw)
         if (source.isEmpty()) return
@@ -1112,11 +1352,8 @@ class CaptionEngine(private val context: Context) {
         // The line is final now: drop the half-sentence and its place on screen.
         liveTurnId++
         livePartialGate.reset()
-
-        val korean = translateLive(source)
-        if (korean.isBlank()) return
-        addLine(korean)
-        postLines(currentLines(null))
+        startTranslateWorker()
+        finalRequests.trySend(source)
     }
 
     /** Text the model itself produced (the subtitle-agent profile writes Korean directly). */
@@ -1158,7 +1395,18 @@ class CaptionEngine(private val context: Context) {
         postLines(currentLines(null))
     }
 
-    private fun translateLive(source: String): String {
+    /** The half-sentence lines share one consumer, whichever engine produces them. */
+    private fun startPartialWorker() {
+        if (partialWorker != null) return
+        partialWorker = scope.launch { consumePartialRequests() }
+    }
+
+    /**
+     * Translates one line with the ML Kit models. When the background download is still going
+     * it waits for it (bounded), so a line that arrived early is not lost.
+     */
+    private suspend fun translateAwait(source: String): String {
+        withTimeoutOrNull(TRANSLATOR_READY_WAIT_MS) { translatorsReady.await() }
         val language = detectSourceLanguage(source)
         val client = liveTranslators[language]
             ?: liveTranslators.values.firstOrNull()
@@ -1281,6 +1529,14 @@ class CaptionEngine(private val context: Context) {
         liveEvents.clear()
         livePartialGate.reset()
         liveTurnId++
+        speechEngine?.stop()
+        speechEngine = null
+        translateWorker?.cancel()
+        translateWorker = null
+        partialWorker?.cancel()
+        partialWorker = null
+        translatorsJob?.cancel()
+        translatorsJob = null
         liveGate?.reset()
         closeLive()
         releaseAudio()
@@ -1346,6 +1602,9 @@ class CaptionEngine(private val context: Context) {
         private const val LIVE_SETUP_TIMEOUT_MS = 12_000L
         private const val LIVE_BATCH_BYTES = 1_600 // 50 ms of 16 kHz 16-bit mono
         private const val LIVE_RECONNECT_ATTEMPTS = 4
+
+        /** How long a finished line waits for the ML Kit models to finish downloading. */
+        private const val TRANSLATOR_READY_WAIT_MS = 60_000L
 
         private val tagPattern = Regex("<\\|[^|]*\\|>")
         private val japanesePattern = Regex("[\\u3040-\\u30ff\\u4e00-\\u9fff]")

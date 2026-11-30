@@ -1,8 +1,8 @@
 # 일영 한글자막 (Ja/En → Ko Live Subtitle)
 
 휴대폰에서 재생되는 **일본어·영어 소리**를 **한국어 자막**으로 바꿔 화면 위에 띄우는 안드로이드 앱입니다.
-v1.2.0 부터는 **API 키가 전혀 필요 없습니다** — 폰 안에서 고성능 일본어 인식(Sherpa-ONNX SenseVoiceSmall)과
-번역(ML Kit)이 모두 돌아갑니다.
+v1.2.0 부터는 **API 키가 전혀 필요 없습니다** — 폰 안에서 고성능 일본어 인식과 번역이 모두 돌아갑니다.
+v1.3.2 부터는 **설정 화면에서 엔진을 고르고**, **앱 안에서 바로 업데이트**할 수 있습니다.
 
 - **하나로 합친 플로팅 패널** — 반투명 자막 상자 바로 위에 **▶ 시작 / ⏸ 일시정지 / ✕ 종료** 아이콘(28dp)이 작게 붙어 있습니다.
 - **위아래 폭이 같은 패널** — 컨트롤 바와 자막 상자가 **정확히 같은 폭**(화면의 88%, 최대 360dp)으로 나란히 정렬됩니다.
@@ -13,14 +13,20 @@ v1.2.0 부터는 **API 키가 전혀 필요 없습니다** — 폰 안에서 고
 
 | 엔진 | 네트워크 | 키 | 특징 |
 | --- | --- | --- | --- |
-| **무료 오프라인** (기본) | 첫 준비만 | **없음** | Sherpa-ONNX **SenseVoiceSmall int8** 인식 + Silero VAD + ML Kit 번역. 드라마 대사·BGM·구어에 강하고 전부 폰 안에서 처리 |
-| **Gemini AI 실시간** (선택) | 필요 | 내장 키 (내 키로 바꿀 수 있음) | **Gemini Live API WebSocket** 으로 영어/일본어 소리를 실시간 전사하고, 폰 안 ML Kit 번역으로 한국어 자막을 만듭니다. 말소리 구간만 올려 토큰을 아낍니다 |
+| **온디바이스** (기본) | 첫 준비만 | **없음** | Android `SpeechRecognizer` 로 재생 소리를 바로 받아쓰고 ML Kit 로 번역합니다. 폰이 재생 소리를 받지 못하면 내장 **SenseVoiceSmall int8** + Silero VAD 로 자동 전환합니다 |
+| **Google Gemini Live** (고품질) | 필요 | 내장 키 (내 키로 바꿀 수 있음) | **WebSocket 을 먼저 연결**(보통 1초 안)하고 ML Kit 번역 모델은 백그라운드에서 준비합니다. 말소리 구간만 올려 토큰을 아낍니다 |
 | **OpenAI** (선택) | 필요 | 본인 API 키 | Whisper 로 받아쓴 뒤 `gpt-4o-mini` 가 자막으로 다듬습니다 |
 
-Gemini / OpenAI 는 앱의 **고급 설정 (선택: 개인 AI 키)** 을 펼쳤을 때만 나옵니다. 기본값은 오프라인이므로
-앱이 키를 요구하지 않습니다. Gemini 는 **키를 비워 두면 APK 에 심어진 내장 키**로 바로 동작하고,
-내 키를 붙여 넣으면 그 키가 우선합니다. 입력한 키는 폰의 앱 저장소(SharedPreferences)에만 저장되고
-서버로 따로 보내지 않습니다(내장 키는 BuildConfig 에서 읽기만 합니다).
+엔진 선택은 설정 화면에 그대로 보이고, **개인 AI 키** 입력칸만 '고급 설정'에 접혀 있습니다.
+Gemini 는 **키를 비워 두면 APK 에 심어진 내장 키**로 바로 동작하고, 내 키를 붙여 넣으면 그 키가 우선합니다.
+입력한 키는 폰의 앱 저장소(SharedPreferences)에만 저장되고 서버로 따로 보내지 않습니다.
+
+### 지니 AI 허브 공유 모델
+
+같은 서명 키로 빌드된 **지니 AI 허브**(`com.ryujini.jiniai`)가 Gemma 모델을 한 번만 받아 두고 나눠 쓰는 구조입니다.
+이 앱은 `ACCESS_MODEL` 권한과 `queries`(provider `com.ryujini.jiniai.provider`)를 선언하고,
+설정 화면에서 `content://com.ryujini.jiniai.provider/status`(모델 이름·크기·준비 여부)를 읽어 표시하며,
+그 줄을 누르면 `/model` 을 실제로 열어 **공유 모델 연결을 확인**합니다. (자막 추론에는 아직 쓰지 않습니다.)
 
 ## 어떻게 동작하나
 
@@ -28,11 +34,11 @@ Gemini / OpenAI 는 앱의 **고급 설정 (선택: 개인 AI 키)** 을 펼쳤�
 다른 앱의 재생 소리
    │  AudioPlaybackCapture (MediaProjection, 16kHz mono PCM)
    ▼
-Silero VAD (sherpa-onnx) — 배경음악 속에서도 말소리 구간만 잘라냄
-   ├─ 오프라인(기본) : SenseVoiceSmall int8 인식 → ML Kit 일본어→한국어 번역
-   ├─ Gemini AI 실시간 : 100Hz 하이패스 + Silero VAD 게이트 → 말소리 구간만 WebSocket 전송
-   │                     → gemini-3.5-transcribe-live 전사 → ML Kit 번역 → 한국어 자막
-   └─ OpenAI         : 에너지 VAD 로 2~4초 청크 → WAV → whisper-1 → gpt-4o-mini → 한국어 자막
+   ├─ 온디바이스        : SpeechRecognizer(EXTRA_AUDIO_SOURCE 파이프) → ML Kit 번역
+   │                      └ 실패하면 Silero VAD → SenseVoiceSmall int8 → ML Kit 번역
+   ├─ Gemini Live       : 100Hz 하이패스 + Silero VAD 게이트 → 말소리 구간만 WebSocket
+   │                      → 실시간 전사 → ML Kit 번역 (모델은 백그라운드에서 준비)
+   └─ OpenAI            : 에너지 VAD 로 2~4초 청크 → WAV → whisper-1 → gpt-4o-mini
    ▼
 플로팅 패널(3줄 고정)
 ```
@@ -50,9 +56,16 @@ Silero VAD (sherpa-onnx) — 배경음악 속에서도 말소리 구간만 잘�
   서버 VAD 가 따로 턴을 자르지 않게 합니다(중복·지연 방지).
 
 - `minSdk 29` (Android 10) — 재생 오디오 캡처(AudioPlaybackCapture) 최소 버전
-- `targetSdk 34`, `versionName 1.3.1` (`versionCode 5`)
+- `targetSdk 34`, `versionName 1.3.2` (`versionCode 6`)
 - 포그라운드 서비스 `foregroundServiceType="mediaProjection"`
-- 오프라인 엔진은 sherpa-onnx 공식 Android AAR(`app/libs/sherpa-onnx-1.13.8.aar`, arm64-v8a / armeabi-v7a)을 사용합니다.
+- 온디바이스 SenseVoice 엔진은 sherpa-onnx 공식 Android AAR(`app/libs/sherpa-onnx-1.13.8.aar`, arm64-v8a / armeabi-v7a)을 사용합니다.
+
+## 앱 안에서 업데이트
+
+설정 화면의 **업데이트 확인** 버튼이
+`https://api.github.com/repos/ryujini/ja-ko-live-subtitle/releases/latest` 를 확인해
+현재 버전(`versionName`)보다 새 릴리스가 있으면 APK 를 내려받아 설치 화면으로 넘깁니다.
+(`FileProvider` + `REQUEST_INSTALL_PACKAGES` — 처음 한 번 '출처를 알 수 없는 앱' 허용이 필요합니다.)
 
 ## 다운로드
 
@@ -63,8 +76,8 @@ Silero VAD (sherpa-onnx) — 배경음악 속에서도 말소리 구간만 잘�
 
 1. 앱을 열고 **다른 앱 위에 표시**(플로팅) 권한을 허용합니다. — 목록의 항목을 누르면 설정 화면이 열립니다.
 2. **자막 시작** 을 누르면 마이크·알림 권한과 **화면 캡처 허용** 을 차례로 묻습니다.
-3. 처음 한 번 일본어 인식 모델(**SenseVoiceSmall int8, 약 239MB**)과 번역 모델을 내려받습니다.
-   (Hugging Face 의 sherpa-onnx 공식 모델 저장소에서 받고, 앱 내부 저장소에만 둡니다. 이어받기를 지원합니다.)
+3. 기본 **안드로이드 음성인식** 은 모델을 받지 않습니다(일본어 인식 모델이 없는 폰이면 내장 엔진으로 넘어가며,
+   그때 고성능 일본어 인식 모델(**SenseVoiceSmall int8, 약 239MB**)과 번역 모델을 한 번 내려받습니다).
 4. 일본어 영상·음악을 재생하면 자막 패널이 뜹니다. 필요하면 끌어서 위치를 옮기세요.
 
 ## 빌드

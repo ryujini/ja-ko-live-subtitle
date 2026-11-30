@@ -9,6 +9,21 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
+    <!-- v1.3.2: 설정의 '업데이트 확인'이 내려받은 APK 를 설치 화면으로 넘깁니다. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
+    <!-- v1.3.2: 지니 AI 허브(com.ryujini.jiniai)가 같은 서명 키의 앱에 공유하는 Gemma 모델. -->
+    <uses-permission android:name="com.ryujini.jiniai.permission.ACCESS_MODEL" />
+
+    <queries>
+        <provider android:authorities="com.ryujini.jiniai.provider" />
+        <package android:name="com.ryujini.jiniai" />
+        <!-- Android 음성인식(SpeechRecognizer) 서비스 -->
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="true"
         android:icon="@drawable/ic_launcher"
@@ -33,5 +48,16 @@
             android:name=".SubtitleService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
+
+        <!-- 사용자가 허용한 경우에만, 내려받은 업데이트 APK 를 설치 화면으로 넘깁니다. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>

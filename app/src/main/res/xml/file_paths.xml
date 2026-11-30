@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- UpdateChecker downloads the release APK into cacheDir/updates. -->
+    <cache-path name="updates" path="updates/" />
+    <files-path name="update_files" path="updates/" />
+</paths>

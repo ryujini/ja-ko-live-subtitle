@@ -16,14 +16,32 @@ import android.content.Context
 object Prefs {
 
     enum class Mode(val id: String, val label: String) {
-        OFFLINE("offline", "오프라인"),
-        GEMINI("gemini", "Gemini AI"),
+        OFFLINE("offline", "온디바이스"),
+        GEMINI("gemini", "Google Gemini Live"),
         OPENAI("openai", "OpenAI");
 
         val isAi: Boolean get() = this != OFFLINE
 
         companion object {
             fun from(id: String?): Mode = entries.firstOrNull { it.id == id } ?: OFFLINE
+        }
+    }
+
+    /**
+     * v1.3.2: how the free on-device mode recognizes Japanese.
+     *
+     *  - [SPEECH] — Android's own `SpeechRecognizer` (the service the keyboard uses), fed with
+     *    the captured playback audio. Nothing to download, starts in a moment.
+     *  - [SENSE_VOICE] — the bundled SenseVoice recognizer: a 239 MB one-time download, but it
+     *    works fully offline and does not depend on the phone's speech service.
+     */
+    enum class OfflineBackend(val id: String, val label: String) {
+        SPEECH("speech", "안드로이드 음성인식"),
+        SENSE_VOICE("sensevoice", "내장 SenseVoice");
+
+        companion object {
+            fun from(id: String?): OfflineBackend =
+                entries.firstOrNull { it.id == id } ?: SPEECH
         }
     }
 
@@ -37,6 +55,13 @@ object Prefs {
 
     fun setMode(context: Context, mode: Mode) {
         sp(context).edit().putString("mode", mode.id).apply()
+    }
+
+    fun offlineBackend(context: Context): OfflineBackend =
+        OfflineBackend.from(sp(context).getString("offline_backend", null))
+
+    fun setOfflineBackend(context: Context, backend: OfflineBackend) {
+        sp(context).edit().putString("offline_backend", backend.id).apply()
     }
 
     /** Exactly what the user typed/saved. Empty when they never entered a key. */

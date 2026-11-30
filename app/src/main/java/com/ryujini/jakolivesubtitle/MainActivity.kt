@@ -24,27 +24,46 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.widget.doAfterTextChanged
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var overlayRow: TextView
     private lateinit var micRow: TextView
+    private lateinit var hubRow: TextView
     private lateinit var statusText: TextView
     private lateinit var modelInfo: TextView
     private lateinit var engineSummary: TextView
     private lateinit var advancedToggle: TextView
     private lateinit var advancedSection: View
     private lateinit var engineGroup: RadioGroup
+    private lateinit var offlineGroup: RadioGroup
+    private lateinit var offlineNote: TextView
     private lateinit var keyRow: View
     private lateinit var apiKeyInput: EditText
     private lateinit var toggleKeyButton: Button
     private lateinit var keyHint: TextView
     private lateinit var keyState: TextView
+    private lateinit var versionText: TextView
+    private lateinit var updateState: TextView
+    private lateinit var updateButton: Button
 
     private var currentMode: Prefs.Mode = Prefs.Mode.OFFLINE
+    private var currentBackend: Prefs.OfflineBackend = Prefs.OfflineBackend.SPEECH
     private var keyVisible = false
     private var advancedOpen = false
     private var waitingForOverlayPermission = false
+
+    // v1.3.2 업데이트: 확인 -> 내려받기 -> 설치
+    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var pendingUpdate: UpdateChecker.Release? = null
+    private var updateBusy = false
+    private var waitingForInstallPermission = false
 
     private val captureLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -82,22 +101,35 @@ class MainActivity : AppCompatActivity() {
 
         overlayRow = findViewById(R.id.overlayRow)
         micRow = findViewById(R.id.micRow)
+        hubRow = findViewById(R.id.hubRow)
         statusText = findViewById(R.id.statusText)
         modelInfo = findViewById(R.id.modelInfo)
         engineSummary = findViewById(R.id.engineSummary)
         advancedToggle = findViewById(R.id.advancedToggle)
         advancedSection = findViewById(R.id.advancedSection)
         engineGroup = findViewById(R.id.engineGroup)
+        offlineGroup = findViewById(R.id.offlineBackendGroup)
+        offlineNote = findViewById(R.id.offlineNote)
         keyRow = findViewById(R.id.keyRow)
         apiKeyInput = findViewById(R.id.apiKeyInput)
         toggleKeyButton = findViewById(R.id.toggleKey)
         keyHint = findViewById(R.id.keyHint)
         keyState = findViewById(R.id.keyState)
+        versionText = findViewById(R.id.versionText)
+        updateState = findViewById(R.id.updateState)
+        updateButton = findViewById(R.id.updateButton)
 
         findViewById<Button>(R.id.startButton).setOnClickListener { beginStart() }
         overlayRow.setOnClickListener { openOverlaySettings() }
         engineSummary.setOnClickListener { setAdvancedOpen(!advancedOpen) }
         advancedToggle.setOnClickListener { setAdvancedOpen(!advancedOpen) }
+        hubRow.setOnClickListener { verifyHubModel() }
+        updateButton.setOnClickListener {
+            val release = pendingUpdate
+            if (release != null) installUpdate(release) else checkForUpdate()
+        }
+        versionText.text =
+            "현재 버전 v${BuildConfig.VERSION_NAME} (versionCode ${BuildConfig.VERSION_CODE})"
 
         Prefs.migrateToKeyFreeDefault(this)
         setUpEngineSettings()
@@ -119,9 +151,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun setUpEngineSettings() {
         currentMode = Prefs.mode(this)
+        currentBackend = Prefs.offlineBackend(this)
         engineGroup.check(radioIdFor(currentMode))
-        // The optional AI section stays folded unless the user already chose an AI engine.
-        setAdvancedOpen(currentMode.isAi, fromUser = false)
+        offlineGroup.check(backendRadioId(currentBackend))
+        // Only the optional key field stays folded.
+        setAdvancedOpen(false, fromUser = false)
 
         // Only the user's own key is shown; the built-in one never leaves BuildConfig.
         apiKeyInput.setText(Prefs.savedApiKey(this, currentMode))
@@ -154,6 +188,20 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        offlineGroup.setOnCheckedChangeListener { _, checkedId ->
+            val backend = when (checkedId) {
+                R.id.radioSenseVoice -> Prefs.OfflineBackend.SENSE_VOICE
+                else -> Prefs.OfflineBackend.SPEECH
+            }
+            if (backend == currentBackend) return@setOnCheckedChangeListener
+            currentBackend = backend
+            Prefs.setOfflineBackend(this, backend)
+            refreshEngineUi()
+            if (SubtitleService.isRunning && currentMode == Prefs.Mode.OFFLINE) {
+                toast("바뀐 인식 방식은 자막을 다시 시작하면 적용됩니다")
+            }
+        }
+
         applyKeyVisibility()
         refreshEngineUi()
     }
@@ -162,9 +210,9 @@ class MainActivity : AppCompatActivity() {
         advancedOpen = open
         advancedSection.visibility = if (open) View.VISIBLE else View.GONE
         advancedToggle.text = if (open) {
-            "고급 설정 (선택: 개인 AI 키) ▾"
+            "고급 설정 (선택: 내 AI 키) ▾"
         } else {
-            "고급 설정 (선택: 개인 AI 키) ▸"
+            "고급 설정 (선택: 내 AI 키) ▸"
         }
         if (fromUser && open) {
             apiKeyInput.clearFocus()
@@ -175,6 +223,11 @@ class MainActivity : AppCompatActivity() {
         Prefs.Mode.GEMINI -> R.id.radioGemini
         Prefs.Mode.OPENAI -> R.id.radioOpenai
         Prefs.Mode.OFFLINE -> R.id.radioOffline
+    }
+
+    private fun backendRadioId(backend: Prefs.OfflineBackend): Int = when (backend) {
+        Prefs.OfflineBackend.SPEECH -> R.id.radioSpeech
+        Prefs.OfflineBackend.SENSE_VOICE -> R.id.radioSenseVoice
     }
 
     private fun applyKeyVisibility() {
@@ -194,9 +247,16 @@ class MainActivity : AppCompatActivity() {
         keyHint.visibility = if (ai) View.VISIBLE else View.GONE
         keyState.visibility = if (ai) View.VISIBLE else View.GONE
 
+        // The recognition backend only means something for the on-device engine.
+        val offline = currentMode == Prefs.Mode.OFFLINE
+        offlineGroup.visibility = if (offline) View.VISIBLE else View.GONE
+        offlineNote.visibility = if (offline) View.VISIBLE else View.GONE
+
         engineSummary.text = when (currentMode) {
-            Prefs.Mode.OFFLINE -> "지금 엔진: 무료 오프라인 · Sherpa-ONNX SenseVoice (API 키 필요 없음)"
-            Prefs.Mode.GEMINI -> "지금 엔진: Gemini 실시간 자막 (WebSocket · 키를 비우면 내장 키 자동 사용)"
+            Prefs.Mode.OFFLINE ->
+                "지금 엔진: 온디바이스 · 무료 (API 키 없음)"
+            Prefs.Mode.GEMINI ->
+                "지금 엔진: Google Gemini Live · 고품질 (키를 비우면 내장 키)"
             Prefs.Mode.OPENAI -> "지금 엔진: OpenAI (내 API 키 사용)"
         }
 
@@ -211,20 +271,28 @@ class MainActivity : AppCompatActivity() {
             Prefs.Mode.OFFLINE -> ""
         }
 
-        modelInfo.text = if (ai) {
-            if (currentMode == Prefs.Mode.GEMINI) {
-                "Gemini 실시간 모드: 소리를 폰에서 음성 구간만 골라 WebSocket으로 흘려보내고, 받아쓴 문장을 폰 안의 번역 모델로 한국어 자막으로 만듭니다. 처음 한 번 번역 모델을 내려받고, 그 뒤에는 인터넷과 Gemini 키만 있으면 됩니다. (오프라인 엔진으로 돌아가려면 위에서 '무료 오프라인'을 고르세요.)"
-            } else {
-                "AI 모드: 일본어 인식 모델을 받지 않습니다. 소리를 2~4초 단위로 잘라 AI에 보내 번역하므로 인터넷과 API 키가 필요합니다. (오프라인 엔진으로 돌아가려면 위에서 '무료 오프라인'을 고르세요.)"
-            }
-        } else {
-            val ready = ModelStore.isReady(this)
-            val big = ModelStore.downloadSummary()
-            if (ready) {
-                "고성능 일본어 모델(SenseVoice) 준비됨 — 이제 인터넷 없이 폰 안에서 인식·번역합니다."
-            } else {
-                "첫 시작 때 고성능 일본어 인식 모델($big)을 한 번만 내려받습니다. 받은 뒤에는 인터넷 없이, API 키 없이 동작합니다."
-            }
+        offlineNote.text = when (currentBackend) {
+            Prefs.OfflineBackend.SPEECH ->
+                "안드로이드 음성인식은 폰에 이미 있는 무료 인식 기능을 써서 바로 시작합니다. 이 폰이 재생 소리를 받지 못하면 내장 SenseVoice로 자동 전환됩니다."
+            Prefs.OfflineBackend.SENSE_VOICE ->
+                "내장 SenseVoice는 첫 시작 때 일본어 모델(약 239MB)을 한 번 내려받고, 그 뒤에는 인터넷 없이 동작합니다."
+        }
+
+        modelInfo.text = when (currentMode) {
+            Prefs.Mode.GEMINI ->
+                "Gemini 실시간 모드: WebSocket을 먼저 연결하고, 번역 모델은 뒤에서 준비합니다. 소리는 폰에서 말소리 구간만 골라 보내고, 받아쓴 문장을 폰 안의 ML Kit 모델로 한국어 자막으로 만듭니다."
+            Prefs.Mode.OPENAI ->
+                "AI 모드: 일본어 인식 모델을 받지 않습니다. 소리를 2~4초 단위로 잘라 AI에 보내 번역하므로 인터넷과 API 키가 필요합니다."
+            Prefs.Mode.OFFLINE ->
+                if (currentBackend == Prefs.OfflineBackend.SENSE_VOICE) {
+                    if (ModelStore.isReady(this)) {
+                        "고성능 일본어 모델(SenseVoice) 준비됨 — 이제 인터넷 없이 폰 안에서 인식·번역합니다."
+                    } else {
+                        "첫 시작 때 고성능 일본어 인식 모델(${ModelStore.downloadSummary()})을 한 번만 내려받습니다."
+                    }
+                } else {
+                    "Android 음성인식 + ML Kit 번역 — 키도, 모델 다운로드도 없이 시작합니다. 일본어 음성 인식 모델이 없는 폰이면 내장 엔진으로 자동 전환합니다."
+                }
         }
         refreshKeyState()
     }
@@ -245,6 +313,140 @@ class MainActivity : AppCompatActivity() {
                 if (key.length >= 12 || (key.isEmpty() && builtIn)) R.color.ok else R.color.warn
             )
         )
+    }
+
+    // ------------------------------------------------------------- 지니 AI 허브
+
+    private fun refreshHubStatus() {
+        hubRow.text = "지니 AI 허브 확인 중…"
+        hubRow.setTextColor(ContextCompat.getColor(this, R.color.muted))
+        uiScope.launch {
+            val status = JiniAiHub.status(applicationContext)
+            runOnUiThread {
+                hubRow.text = status.summary() + "\n(눌러서 공유 모델 연결을 확인합니다)"
+                hubRow.setTextColor(
+                    ContextCompat.getColor(
+                        this@MainActivity,
+                        when {
+                            status.ready -> R.color.ok
+                            status.installed -> R.color.ink
+                            else -> R.color.muted
+                        }
+                    )
+                )
+            }
+        }
+    }
+
+    /** Reads `/model` once: proves the shared model is reachable, not just advertised. */
+    private fun verifyHubModel() {
+        hubRow.text = "지니 AI 허브 모델 연결 확인 중…"
+        uiScope.launch {
+            val status = JiniAiHub.status(applicationContext)
+            val model = if (status.installed) JiniAiHub.openModel(applicationContext) else null
+            val opened = model != null
+            try {
+                model?.close()
+            } catch (e: Exception) {
+                // already closed
+            }
+            runOnUiThread {
+                hubRow.text = when {
+                    !status.installed -> status.summary()
+                    opened -> status.summary() + "\n✅ 모델 파일 연결 확인됨"
+                    else -> status.summary() + "\n⚠ 모델 파일을 열 수 없습니다"
+                }
+                toast(
+                    when {
+                        !status.installed -> "지니 AI 허브를 찾지 못했습니다"
+                        opened -> "지니 AI 허브 모델 연결을 확인했습니다"
+                        else -> "지니 AI 허브 모델을 열 수 없습니다"
+                    }
+                )
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- update
+
+    private fun checkForUpdate() {
+        if (updateBusy) return
+        updateBusy = true
+        updateButton.isEnabled = false
+        updateButton.text = "확인 중…"
+        updateState.text = "GitHub 릴리스에서 최신 버전을 확인하는 중…"
+        uiScope.launch {
+            val result = UpdateChecker.check(BuildConfig.VERSION_NAME)
+            runOnUiThread {
+                updateBusy = false
+                updateButton.isEnabled = true
+                when (result) {
+                    is UpdateChecker.Result.UpToDate -> {
+                        pendingUpdate = null
+                        updateButton.text = "다시 확인"
+                        updateState.text = "최신 버전을 쓰고 있습니다 (v${result.current})."
+                    }
+
+                    is UpdateChecker.Result.Failed -> {
+                        pendingUpdate = null
+                        updateButton.text = "다시 확인"
+                        updateState.text = "⚠ ${result.message}"
+                    }
+
+                    is UpdateChecker.Result.Available -> {
+                        pendingUpdate = result.release
+                        updateButton.text = "v${result.release.version} 업데이트 설치"
+                        val size = result.release.sizeText()
+                        updateState.text = "새 버전 v${result.release.version}" +
+                            (if (size.isNotBlank()) " ($size)" else "") +
+                            " 이 있습니다. 버튼을 누르면 내려받아 설치합니다."
+                    }
+                }
+            }
+        }
+    }
+
+    private fun installUpdate(release: UpdateChecker.Release) {
+        if (!UpdateChecker.canInstall(this)) {
+            waitingForInstallPermission = true
+            updateState.text =
+                "'출처를 알 수 없는 앱' 설치를 허용해야 합니다. 열리는 설정에서 이 앱을 허용한 뒤 돌아오세요."
+            try {
+                startActivity(UpdateChecker.installPermissionIntent(this))
+            } catch (e: ActivityNotFoundException) {
+                toast("설정 화면을 열지 못했습니다 — 설정 > 앱 > 특수 접근 권한에서 허용해 주세요")
+            }
+            return
+        }
+        if (updateBusy) return
+        updateBusy = true
+        updateButton.isEnabled = false
+        updateState.text = "내려받는 중… 0%"
+        uiScope.launch {
+            val apk = UpdateChecker.download(applicationContext, release) { percent ->
+                runOnUiThread { updateState.text = "내려받는 중… $percent%" }
+            }
+            runOnUiThread {
+                updateBusy = false
+                updateButton.isEnabled = true
+                if (apk == null) {
+                    updateState.text = "⚠ 다운로드에 실패했습니다 — 잠시 뒤 다시 시도해 주세요."
+                    updateButton.text = "다시 시도"
+                    return@runOnUiThread
+                }
+                launchInstaller(apk)
+            }
+        }
+    }
+
+    private fun launchInstaller(apk: File) {
+        updateState.text = "설치 화면을 여는 중…"
+        try {
+            startActivity(UpdateChecker.installIntent(this, apk))
+            updateState.text = "설치 화면이 열렸습니다. '설치'를 눌러 마무리해 주세요."
+        } catch (e: Exception) {
+            updateState.text = "⚠ 설치 화면을 열지 못했습니다: ${e.message}"
+        }
     }
 
     private fun openUrl(url: String) {
@@ -271,6 +473,7 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
             // not registered
         }
+        uiScope.cancel()
         super.onDestroy()
     }
 
@@ -278,6 +481,12 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         refreshPermissionRows()
         refreshEngineUi()
+        refreshHubStatus()
+        if (waitingForInstallPermission) {
+            waitingForInstallPermission = false
+            val release = pendingUpdate
+            if (release != null && UpdateChecker.canInstall(this)) installUpdate(release)
+        }
         if (waitingForOverlayPermission && Settings.canDrawOverlays(this)) {
             waitingForOverlayPermission = false
             beginStart()
