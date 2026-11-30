@@ -51,8 +51,8 @@ import kotlin.math.sqrt
  * Two families of engines:
  *  - OFFLINE (default, no API key): Android's own [SpeechRecognizer] (or, when it cannot take
  *    the captured audio, the bundled **SenseVoiceSmall int8** recognizer with the Silero VAD)
- *    plus ML Kit translation on the phone. v1.3.2 also reads the `지니 AI 허브` status so the
- *    shared Gemma model is reported and can be connected later.
+ *    plus ML Kit translation on the phone. v1.3.2 also reports the Gemma model the user's
+ *    four 지니 apps share through their `*.modelshare` providers.
  *  - GEMINI (v1.3.0): a Gemini Live API WebSocket stays open while the drama plays. The
  *    Silero VAD + a ~100 Hz high-pass gate keep music, noise and silence on the phone, and
  *    only spoken turns are streamed as 16 kHz PCM; the finalized transcript is turned into a
@@ -406,15 +406,9 @@ class CaptionEngine(private val context: Context) {
         listenOffline()
     }
 
-    /** One short phrase about the shared hub model, appended to the listening status. */
-    private fun hubStatusNote(): String {
-        val hub = JiniAiHub.status(context)
-        return when {
-            hub.ready -> " · 지니 AI 허브 모델 연결 가능"
-            hub.installed -> " · 지니 AI 허브 모델 준비 전"
-            else -> ""
-        }
-    }
+    /** One short phrase about the shared Gemma model, appended to the listening status. */
+    private fun hubStatusNote(): String =
+        if (SharedModelStore(context).isReady()) " · Gemma 4 공유 모델 준비됨" else ""
 
     /**
      * Feeds the captured playback audio into Android's SpeechRecognizer.
@@ -956,7 +950,7 @@ class CaptionEngine(private val context: Context) {
         startTranslatorsAsync()
 
         // null 은 성공, 문자열은 실패 이유. 시간 초과는 완료되지 않은 채 남습니다.
-        val outcome: String? = withTimeoutOrNull(LIVE_SETUP_TIMEOUT_MS + 2_000L) {
+        val outcome: String? = withTimeoutOrNull(LIVE_SETUP_TIMEOUT_MS * 2 + 2_000L) {
             sessionReady.await()
         }
         val error: String? = when {
@@ -1195,8 +1189,10 @@ class CaptionEngine(private val context: Context) {
         liveClient = client
         client.connect()
 
-        val error = withTimeoutOrNull(LIVE_SETUP_TIMEOUT_MS) { ready.await() }
-            ?: "연결 시간 초과".also { client.close() }
+        // `ready` completes with null on success or with a message on failure, so the timeout
+        // itself is detected by "not completed yet" (a null value is a real success).
+        withTimeoutOrNull(LIVE_SETUP_TIMEOUT_MS) { ready.await() }
+        val error: String? = if (ready.isCompleted) ready.getCompleted() else "연결 시간 초과"
         if (error != null) {
             client.close()
             if (liveClient === client) liveClient = null

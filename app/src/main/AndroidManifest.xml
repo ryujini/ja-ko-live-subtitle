@@ -12,12 +12,17 @@
     <!-- v1.3.2: 설정의 '업데이트 확인'이 내려받은 APK 를 설치 화면으로 넘깁니다. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
-    <!-- v1.3.2: 지니 AI 허브(com.ryujini.jiniai)가 같은 서명 키의 앱에 공유하는 Gemma 모델. -->
-    <uses-permission android:name="com.ryujini.jiniai.permission.ACCESS_MODEL" />
+    <!-- v1.3.2: 같은 서명 키로 서명된 지니 앱끼리 온디바이스 Gemma 모델을 나눠 씁니다. -->
+    <permission
+        android:name="com.ryujini.permission.JINI_MODEL_SHARE"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="com.ryujini.permission.JINI_MODEL_SHARE" />
 
     <queries>
-        <provider android:authorities="com.ryujini.jiniai.provider" />
-        <package android:name="com.ryujini.jiniai" />
+        <provider android:authorities="com.ryujini.cleanshieldbrowser.modelshare" />
+        <provider android:authorities="com.ryujini.jinijanggi.modelshare" />
+        <provider android:authorities="com.ryujini.jakolivesubtitle.modelshare" />
+        <provider android:authorities="com.ryujini.jiniphoto.modelshare" />
         <!-- Android 음성인식(SpeechRecognizer) 서비스 -->
         <intent>
             <action android:name="android.speech.RecognitionService" />
@@ -48,6 +53,13 @@
             android:name=".SubtitleService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
+
+        <!-- 내려받은 Gemma 모델을 같은 서명 키의 지니 앱에 나눠 줍니다(읽기 전용). -->
+        <provider
+            android:name=".ModelShareProvider"
+            android:authorities="com.ryujini.jakolivesubtitle.modelshare"
+            android:exported="true"
+            android:permission="com.ryujini.permission.JINI_MODEL_SHARE" />
 
         <!-- 사용자가 허용한 경우에만, 내려받은 업데이트 APK 를 설치 화면으로 넘깁니다. -->
         <provider

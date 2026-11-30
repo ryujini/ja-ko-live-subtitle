@@ -21,12 +21,18 @@ v1.3.2 부터는 **설정 화면에서 엔진을 고르고**, **앱 안에서 �
 Gemini 는 **키를 비워 두면 APK 에 심어진 내장 키**로 바로 동작하고, 내 키를 붙여 넣으면 그 키가 우선합니다.
 입력한 키는 폰의 앱 저장소(SharedPreferences)에만 저장되고 서버로 따로 보내지 않습니다.
 
-### 지니 AI 허브 공유 모델
+### 지니 앱끼리 Gemma 모델 공유
 
-같은 서명 키로 빌드된 **지니 AI 허브**(`com.ryujini.jiniai`)가 Gemma 모델을 한 번만 받아 두고 나눠 쓰는 구조입니다.
-이 앱은 `ACCESS_MODEL` 권한과 `queries`(provider `com.ryujini.jiniai.provider`)를 선언하고,
-설정 화면에서 `content://com.ryujini.jiniai.provider/status`(모델 이름·크기·준비 여부)를 읽어 표시하며,
-그 줄을 누르면 `/model` 을 실제로 열어 **공유 모델 연결을 확인**합니다. (자막 추론에는 아직 쓰지 않습니다.)
+지니브라우저·지니장기·일영 한글자막·지니포토는 같은 릴리스 서명 키로 서명되고, 각자
+`content://<패키지>.modelshare`(`com.ryujini.permission.JINI_MODEL_SHARE`, `protectionLevel="signature"`)를 열어
+온디바이스 Gemma 4 모델을 나눠 씁니다. 별도의 '지니 AI 허브' 앱은 두지 않습니다.
+
+- 한 앱이 모델을 한 번만 내려받아(`gemma-4-E2B-it.litertlm`, 약 2.6GB, LiteRT‑LM) `filesDir/models` 에 두면,
+  다른 지니 앱은 `/status` 로 확인한 뒤 `/model` 에서 한 번만 복사해 갑니다(복사한 앱도 다시 나눠 줍니다).
+- 이 앱 설정의 **공유 모델** 줄은 모델이 이 앱에 있는지·다른 지니 앱에 있는지 보여 주고, 누르면 복사합니다.
+  **모델 내려받기**(진행률 표시)와 **기기에서 파일 가져오기** 버튼도 있습니다.
+- provider 는 `filesDir/models` 의 모델 파일만 내보내며, 서명 키가 다른 앱은 안드로이드가 막습니다.
+- 자막 자체는 이 모델 없이도 동작합니다(SpeechRecognizer + ML Kit). 모델은 네 앱이 함께 쓸 온디바이스 Gemma용입니다.
 
 ## 어떻게 동작하나
 

@@ -21,6 +21,7 @@ import android.widget.RadioGroup
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.widget.doAfterTextChanged
@@ -52,6 +53,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var versionText: TextView
     private lateinit var updateState: TextView
     private lateinit var updateButton: Button
+    private lateinit var modelDownloadButton: Button
+    private lateinit var modelImportButton: Button
+
+    private val modelStore by lazy { SharedModelStore(this) }
+    private var sharedModelBusy = false
+
+    private val modelPicker =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) importSharedModel(uri)
+        }
 
     private var currentMode: Prefs.Mode = Prefs.Mode.OFFLINE
     private var currentBackend: Prefs.OfflineBackend = Prefs.OfflineBackend.SPEECH
@@ -118,12 +129,16 @@ class MainActivity : AppCompatActivity() {
         versionText = findViewById(R.id.versionText)
         updateState = findViewById(R.id.updateState)
         updateButton = findViewById(R.id.updateButton)
+        modelDownloadButton = findViewById(R.id.modelDownloadButton)
+        modelImportButton = findViewById(R.id.modelImportButton)
 
         findViewById<Button>(R.id.startButton).setOnClickListener { beginStart() }
         overlayRow.setOnClickListener { openOverlaySettings() }
         engineSummary.setOnClickListener { setAdvancedOpen(!advancedOpen) }
         advancedToggle.setOnClickListener { setAdvancedOpen(!advancedOpen) }
-        hubRow.setOnClickListener { verifyHubModel() }
+        hubRow.setOnClickListener { onSharedModelRowClick() }
+        modelDownloadButton.setOnClickListener { confirmSharedModelDownload() }
+        modelImportButton.setOnClickListener { pickSharedModelFile() }
         updateButton.setOnClickListener {
             val release = pendingUpdate
             if (release != null) installUpdate(release) else checkForUpdate()
@@ -197,6 +212,7 @@ class MainActivity : AppCompatActivity() {
             currentBackend = backend
             Prefs.setOfflineBackend(this, backend)
             refreshEngineUi()
+            if (backend == Prefs.OfflineBackend.SPEECH) adoptSharedModelIfAvailable()
             if (SubtitleService.isRunning && currentMode == Prefs.Mode.OFFLINE) {
                 toast("바뀐 인식 방식은 자막을 다시 시작하면 적용됩니다")
             }
@@ -315,56 +331,171 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    // ------------------------------------------------------------- 지니 AI 허브
+    // ------------------------------------------------------------- shared Gemma model
 
-    private fun refreshHubStatus() {
-        hubRow.text = "지니 AI 허브 확인 중…"
+    /**
+     * v1.3.2: the four 지니 apps share one on-device Gemma model through signature-protected
+     * `*.modelshare` providers. This row says where the model is: here, in another 지니 app,
+     * or nowhere yet.
+     */
+    private fun refreshSharedModel() {
+        val local = modelStore.status()
+        if (local.ready) {
+            hubRow.text = local.summary() + "\n(다른 지니 앱이 이 모델을 함께 쓸 수 있습니다)"
+            hubRow.setTextColor(ContextCompat.getColor(this, R.color.ok))
+            return
+        }
+        hubRow.text = "다른 지니 앱에서 공유 모델을 찾는 중…"
         hubRow.setTextColor(ContextCompat.getColor(this, R.color.muted))
         uiScope.launch {
-            val status = JiniAiHub.status(applicationContext)
+            val shared = ModelShare.findShared(applicationContext)
             runOnUiThread {
-                hubRow.text = status.summary() + "\n(눌러서 공유 모델 연결을 확인합니다)"
-                hubRow.setTextColor(
-                    ContextCompat.getColor(
-                        this@MainActivity,
-                        when {
-                            status.ready -> R.color.ok
-                            status.installed -> R.color.ink
-                            else -> R.color.muted
-                        }
-                    )
-                )
+                if (shared != null) {
+                    hubRow.text = "다른 지니 앱(${shared.peer.label})에 Gemma 4 모델이 있습니다 · " +
+                        shared.status.sizeLabel + "\n(눌러서 이 앱으로 복사합니다)"
+                    hubRow.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.ink))
+                } else {
+                    hubRow.text = "공유 모델 없음 — 다른 지니 앱에도 아직 없습니다. " +
+                        "아래에서 한 번만 내려받으면 네 앱이 함께 씁니다."
+                    hubRow.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.muted))
+                }
             }
         }
     }
 
-    /** Reads `/model` once: proves the shared model is reachable, not just advertised. */
-    private fun verifyHubModel() {
-        hubRow.text = "지니 AI 허브 모델 연결 확인 중…"
+    private fun onSharedModelRowClick() {
+        if (modelStore.isReady()) {
+            toast("모델이 준비되어 있습니다 — 같은 서명 키의 지니 앱과 공유 중")
+            refreshSharedModel()
+            return
+        }
+        if (sharedModelBusy) return
+        hubRow.text = "다른 지니 앱에서 공유 모델을 찾는 중…"
         uiScope.launch {
-            val status = JiniAiHub.status(applicationContext)
-            val model = if (status.installed) JiniAiHub.openModel(applicationContext) else null
-            val opened = model != null
-            try {
-                model?.close()
-            } catch (e: Exception) {
-                // already closed
-            }
+            val shared = ModelShare.findShared(applicationContext)
             runOnUiThread {
-                hubRow.text = when {
-                    !status.installed -> status.summary()
-                    opened -> status.summary() + "\n✅ 모델 파일 연결 확인됨"
-                    else -> status.summary() + "\n⚠ 모델 파일을 열 수 없습니다"
+                if (shared == null) {
+                    toast("다른 지니 앱에도 모델이 없습니다 — '모델 내려받기'를 한 번만 눌러 주세요")
+                    refreshSharedModel()
+                } else {
+                    copySharedModel(shared)
                 }
-                toast(
-                    when {
-                        !status.installed -> "지니 AI 허브를 찾지 못했습니다"
-                        opened -> "지니 AI 허브 모델 연결을 확인했습니다"
-                        else -> "지니 AI 허브 모델을 열 수 없습니다"
-                    }
-                )
             }
         }
+    }
+
+    /** Selecting the on-device engine quietly takes a copy from another 지니 app if it has one. */
+    private fun adoptSharedModelIfAvailable() {
+        if (modelStore.isReady() || sharedModelBusy) return
+        uiScope.launch {
+            val shared = ModelShare.findShared(applicationContext) ?: return@launch
+            runOnUiThread { copySharedModel(shared) }
+        }
+    }
+
+    private fun copySharedModel(shared: ModelShare.Shared) {
+        if (sharedModelBusy) return
+        sharedModelBusy = true
+        setModelButtonsEnabled(false)
+        hubRow.text = "${shared.peer.label}에서 모델 복사 중… 0%"
+        uiScope.launch {
+            val copied = ModelShare.copyFrom(applicationContext, shared, modelStore) { done, total ->
+                val percent = if (total > 0) ((done * 100) / total).toInt() else 0
+                runOnUiThread { hubRow.text = "${shared.peer.label}에서 모델 복사 중… $percent%" }
+            }
+            runOnUiThread {
+                sharedModelBusy = false
+                setModelButtonsEnabled(true)
+                toast(if (copied != null) "모델을 공유받았습니다" else "모델 복사에 실패했습니다")
+                refreshSharedModel()
+            }
+        }
+    }
+
+    private fun confirmSharedModelDownload() {
+        if (sharedModelBusy) return
+        if (modelStore.isReady()) {
+            toast("이미 모델이 준비되어 있습니다")
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Gemma 4 모델 내려받기")
+            .setMessage(
+                "${JiniModel.downloadSummary()} 모델을 한 번만 내려받고, 같은 서명 키의 지니 앱" +
+                    "(지니브라우저·지니장기·지니포토)도 이 모델을 함께 씁니다. Wi-Fi 연결을 권장합니다."
+            )
+            .setPositiveButton("내려받기") { _, _ -> downloadSharedModel() }
+            .setNegativeButton("취소", null)
+            .show()
+    }
+
+    private fun downloadSharedModel() {
+        if (sharedModelBusy) return
+        sharedModelBusy = true
+        setModelButtonsEnabled(false)
+        hubRow.text = "모델 내려받는 중… 0%"
+        uiScope.launch {
+            try {
+                modelStore.download(JiniModel.DEFAULT_URL) { done, total ->
+                    val percent = if (total > 0) ((done * 100) / total).toInt() else 0
+                    val text = "모델 내려받는 중… $percent% (${done / 1048576}MB)"
+                    runOnUiThread { hubRow.text = text }
+                }
+                runOnUiThread {
+                    toast("모델 준비 완료 — 다른 지니 앱과 공유됩니다")
+                    refreshSharedModel()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    hubRow.text = "⚠ 모델 내려받기 실패: ${e.message}"
+                    toast("모델 내려받기에 실패했습니다")
+                }
+            } finally {
+                sharedModelBusy = false
+                runOnUiThread { setModelButtonsEnabled(true) }
+            }
+        }
+    }
+
+    private fun pickSharedModelFile() {
+        if (sharedModelBusy) return
+        try {
+            modelPicker.launch(arrayOf("*/*"))
+        } catch (e: Exception) {
+            toast("파일 선택기를 열지 못했습니다")
+        }
+    }
+
+    private fun importSharedModel(uri: Uri) {
+        if (sharedModelBusy) return
+        sharedModelBusy = true
+        setModelButtonsEnabled(false)
+        hubRow.text = "파일에서 모델 가져오는 중… 0%"
+        uiScope.launch {
+            try {
+                modelStore.importFromUri(uri) { done, total ->
+                    val percent = if (total > 0) ((done * 100) / total).toInt() else 0
+                    runOnUiThread { hubRow.text = "파일에서 모델 가져오는 중… $percent%" }
+                }
+                runOnUiThread {
+                    toast("모델을 가져왔습니다 — 다른 지니 앱과 공유됩니다")
+                    refreshSharedModel()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    hubRow.text = "⚠ 모델 가져오기 실패: ${e.message}"
+                    toast("모델 파일을 가져오지 못했습니다")
+                }
+            } finally {
+                sharedModelBusy = false
+                runOnUiThread { setModelButtonsEnabled(true) }
+            }
+        }
+    }
+
+    private fun setModelButtonsEnabled(enabled: Boolean) {
+        modelDownloadButton.isEnabled = enabled
+        modelImportButton.isEnabled = enabled
     }
 
     // ------------------------------------------------------------- update
@@ -481,7 +612,7 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         refreshPermissionRows()
         refreshEngineUi()
-        refreshHubStatus()
+        refreshSharedModel()
         if (waitingForInstallPermission) {
             waitingForInstallPermission = false
             val release = pendingUpdate

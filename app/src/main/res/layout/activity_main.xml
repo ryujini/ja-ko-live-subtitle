@@ -175,9 +175,37 @@
             android:background="?attr/selectableItemBackground"
             android:lineSpacingExtra="3dp"
             android:padding="12dp"
-            android:text="지니 AI 허브 확인 중…"
+            android:text="공유 모델(Gemma 4) 확인 중…"
             android:textColor="@color/muted"
             android:textSize="14sp" />
+
+        <LinearLayout
+            android:id="@+id/modelButtons"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/modelDownloadButton"
+                style="?attr/borderlessButtonStyle"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="모델 내려받기"
+                android:textColor="@color/accent"
+                android:textSize="13sp" />
+
+            <Button
+                android:id="@+id/modelImportButton"
+                style="?attr/borderlessButtonStyle"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="기기에서 파일 가져오기"
+                android:textColor="@color/accent"
+                android:textSize="13sp" />
+
+        </LinearLayout>
 
         <Button
             android:id="@+id/startButton"
