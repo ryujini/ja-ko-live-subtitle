@@ -20,6 +20,11 @@ import kotlin.math.min
  *  - the turn closes after [hangoverMs] of silence (or [maxTurnMs] of continuous speech), and
  *    the caller is told with [Event.TurnEnd] so the subtitle can be finalized right away.
  *
+ * The timings are deliberately short: a subtitle that arrives a beat early is worth more to
+ * the viewer than a perfectly trimmed one. ~240 ms of silence ends a line (a comma-length
+ * pause is enough), ~4.8 s of unbroken speech is flushed so a monologue still gets lines, and
+ * 150 ms of audio before the first syllable is kept so the opening consonant is not lost.
+ *
  * Calls are converted into [Event]s; nothing here touches Android, so the whole thing is
  * covered by JVM unit tests.
  */
@@ -28,10 +33,10 @@ class SpeechGate(
     private val filter: HighPassFilter = HighPassFilter(),
     private val sampleRate: Int = 16_000,
     private val frameSamples: Int = 512,
-    private val preRollMs: Int = 250,
-    private val hangoverMs: Int = 450,
+    private val preRollMs: Int = 150,
+    private val hangoverMs: Int = 240,
     private val minSpeechMs: Int = 180,
-    private val maxTurnMs: Int = 12_000,
+    private val maxTurnMs: Int = 4_800,
     private val rmsFloor: Double = 90.0
 ) {
 

@@ -1,6 +1,6 @@
-# 일한 실시간 자막 (Ja-Ko Live Subtitle)
+# 일영 한글자막 (Ja/En → Ko Live Subtitle)
 
-휴대폰에서 재생되는 **일본어 소리**를 **한국어 자막**으로 바꿔 화면 위에 띄우는 안드로이드 앱입니다.
+휴대폰에서 재생되는 **일본어·영어 소리**를 **한국어 자막**으로 바꿔 화면 위에 띄우는 안드로이드 앱입니다.
 v1.2.0 부터는 **API 키가 전혀 필요 없습니다** — 폰 안에서 고성능 일본어 인식(Sherpa-ONNX SenseVoiceSmall)과
 번역(ML Kit)이 모두 돌아갑니다.
 
@@ -41,13 +41,16 @@ Silero VAD (sherpa-onnx) — 배경음악 속에서도 말소리 구간만 잘�
 
 - 폰 안에서 **100Hz 하이패스 필터 + Silero VAD + RMS 게이트**로 말소리 프레임만 골라냅니다.
   배경음악·효과음·정적은 네트워크로 나가지 않습니다.
-- 말이 시작되면 **0.25초 프리롤**을 함께 보내 첫 음절이 잘리지 않게 하고, 말이 멈춘 뒤
-  **0.45초**가 지나면 `activityEnd` 로 턴을 닫아 자막이 바로 확정됩니다.
+- 말이 시작되면 **0.15초 프리롤**을 함께 보내 첫 음절이 잘리지 않게 하고, 말이 멈춘 뒤
+  **0.24초**가 지나면 `activityEnd` 로 턴을 닫아 자막이 바로 확정됩니다. 계속 말하면 **4.8초**마다 끊어
+  자막을 내보냅니다(긴 대사도 계속 갱신).
+- 되감는 중인 문장(interim transcript)도 **약 0.38초마다** 번역해 자막의 마지막 줄에 바로 보여 주고,
+  문장이 끝나면 그 줄을 확정합니다. 음성은 **50ms** 단위로 보내 서버가 더 빨리 듣습니다.
 - Live 세션은 `realtimeInputConfig.automaticActivityDetection.disabled = true` 로 열어
   서버 VAD 가 따로 턴을 자르지 않게 합니다(중복·지연 방지).
 
 - `minSdk 29` (Android 10) — 재생 오디오 캡처(AudioPlaybackCapture) 최소 버전
-- `targetSdk 34`, `versionName 1.3.0` (`versionCode 4`)
+- `targetSdk 34`, `versionName 1.3.1` (`versionCode 5`)
 - 포그라운드 서비스 `foregroundServiceType="mediaProjection"`
 - 오프라인 엔진은 sherpa-onnx 공식 Android AAR(`app/libs/sherpa-onnx-1.13.8.aar`, arm64-v8a / armeabi-v7a)을 사용합니다.
 
@@ -74,6 +77,25 @@ GitHub Actions 가 `main` 에 push 될 때마다 debug APK 를 만들어 릴리�
 ```bash
 # Gemini 실시간 자막의 내장 키를 함께 빌드할 때 (없으면 사용자가 앱에서 직접 키를 넣어야 합니다)
 GEMINI_API_KEY=... gradle assembleDebug
+```
+
+릴리스 APK 는 **고정 서명 키**로 서명합니다. CI 는 secret 에 담긴 keystore 를 풀어 아래 환경변수로 넘기고,
+같은 키로 계속 서명하므로 새 버전을 지우지 않고 덮어 설치할 수 있습니다.
+(`clean-shield-browser`, `jini-janggi` 와 같은 이름입니다.)
+
+| 환경변수 | 뜻 |
+| --- | --- |
+| `SIGNING_KEY_FILE` | 풀어 둔 keystore 파일 경로 (`.jks` 면 JKS, 그 외 PKCS12) |
+| `SIGNING_STORE_PASS` | keystore 비밀번호 |
+| `SIGNING_ALIAS` | 키 별칭 (`SIGNING_KEY_ALIAS` 도 받습니다) |
+| `SIGNING_KEY_PASS` | 키 비밀번호 |
+
+키가 없는 로컬 빌드에서는 예전처럼 debug 키로 서명합니다.
+
+```bash
+SIGNING_KEY_FILE=$RUNNER_TEMP/signing/release.p12 \
+SIGNING_STORE_PASS=... SIGNING_ALIAS=... SIGNING_KEY_PASS=... \
+GEMINI_API_KEY=... gradle assembleRelease
 ```
 
 테스트:

@@ -167,6 +167,61 @@ class SpeechGateTest {
         assertTrue(events.contains(SpeechGate.Event.TurnStart))
     }
 
+    // ---------------------------------------------------------------- v1.3.1 기본 타이밍
+
+    @Test
+    fun `default timings close a line about 240 ms after the voice stops`() {
+        val detector = FakeDetector(true)
+        val gate = SpeechGate(detector = detector, frameSamples = frameSamples)
+        repeat(30) { gate.accept(speechFrame()) }   // ~1 s of speech
+        detector.set(false)
+
+        var endedAt = -1
+        var index = 0
+        while (index < 40 && endedAt < 0) {
+            if (gate.accept(quietFrame()).contains(SpeechGate.Event.TurnEnd)) endedAt = index
+            index++
+        }
+
+        assertTrue("turn did not end", endedAt >= 0)
+        assertTrue("ended too early: $endedAt frames", endedAt >= (240 / frameMs) - 2)
+        // The old 450 ms hangover must be gone; a line may not dawdle for half a second.
+        assertTrue("ended too late: $endedAt frames", endedAt <= (240 / frameMs) + 2)
+    }
+
+    @Test
+    fun `default timings flush unbroken speech after about five seconds`() {
+        val detector = FakeDetector(true)
+        val gate = SpeechGate(detector = detector, frameSamples = frameSamples)
+
+        var endedAt = -1
+        var index = 0
+        while (index < 400 && endedAt < 0) {
+            if (gate.accept(speechFrame()).contains(SpeechGate.Event.TurnEnd)) endedAt = index
+            index++
+        }
+
+        assertTrue("long speech was never flushed", endedAt >= 0)
+        assertTrue("flushed too early: $endedAt frames", endedAt >= 4_000 / frameMs)
+        assertTrue("flushed too late: $endedAt frames", endedAt <= (4_800 / frameMs) + 2)
+    }
+
+    @Test
+    fun `default pre-roll keeps a short run-up before the first syllable`() {
+        val detector = FakeDetector(false)
+        val gate = SpeechGate(detector = detector, frameSamples = frameSamples)
+        val events = ArrayList<SpeechGate.Event>()
+        repeat(10) { events += gate.accept(speechFrame()) }
+        detector.set(true)
+        repeat(6) { events += gate.accept(speechFrame()) }
+
+        val start = events.indexOfFirst { it == SpeechGate.Event.TurnStart }
+        assertTrue("turn never opened", start >= 0)
+        val audio = events.drop(start).filterIsInstance<SpeechGate.Event.Audio>()
+        assertTrue("pre-roll missing: ${audio.size} frames", audio.size >= 3)
+        assertTrue("pre-roll too long: ${audio.size} frames", audio.size <= 6)
+    }
+
     @Test
     fun `flush closes an open turn once`() {
         val gate = gate(FakeDetector(true))

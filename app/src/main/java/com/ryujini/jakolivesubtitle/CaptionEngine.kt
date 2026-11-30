@@ -53,8 +53,9 @@ import kotlin.math.sqrt
  *  - GEMINI (v1.3.0): a Gemini Live API WebSocket stays open while the drama plays. The
  *    Silero VAD + a ~100 Hz high-pass gate keep music, noise and silence on the phone, and
  *    only spoken turns are streamed as 16 kHz PCM; the finalized transcript is turned into a
- *    Korean line on the phone. A turn is closed ~450 ms after the talking stops, so the line
- *    appears as soon as the sentence is over.
+ *    Korean line on the phone. A turn is closed ~240 ms after the talking stops, and the
+ *    interim transcript is already translated and drawn while the sentence is still being
+ *    spoken (v1.3.1), so the subtitle appears while the line is heard, not after it.
  *  - OPENAI (optional, needs a personal API key): an energy based VAD cuts the stream into
  *    speech chunks (2.5-3.5 s of talk, flushed on ~0.5 s of silence or at 4 s), each chunk
  *    goes to the cloud as a small WAV and comes back as one Korean subtitle line.
@@ -85,6 +86,14 @@ class CaptionEngine(private val context: Context) {
     private val liveTranslators = java.util.concurrent.ConcurrentHashMap<String, Translator>()
     private val liveSubtitle = StringBuilder()
 
+    // v1.3.1: 자막 지연 줄이기 — 말하는 중인 문장(interim transcript)도 번역해 바로 보여 줍니다.
+    private val livePartialGate = PartialSubtitleGate()
+    private val partialRequests = kotlinx.coroutines.channels.Channel<Pair<Int, String>>(
+        kotlinx.coroutines.channels.Channel.CONFLATED
+    )
+    @Volatile
+    private var liveTurnId = 0
+    private val translateLock = Any()
     @Volatile
     private var lastLiveSource = ""
 
@@ -794,7 +803,7 @@ class CaptionEngine(private val context: Context) {
                         sileroVadModelConfig = SileroVadModelConfig(
                             model = path.absolutePath,
                             threshold = 0.45f,
-                            // The gate measures its own ~450 ms hangover; keep the model's own
+                            // The gate measures its own ~240 ms hangover; keep the model's own
                             // silence window short so the two do not add up.
                             minSilenceDuration = 0.1f,
                             minSpeechDuration = 0.15f,
@@ -992,6 +1001,9 @@ class CaptionEngine(private val context: Context) {
         when (event) {
             is SpeechGate.Event.TurnStart -> {
                 batch.reset()
+                // New turn: the interim subtitle starts from an empty sentence.
+                liveTurnId++
+                livePartialGate.start()
                 liveClient?.startTurn()
             }
 
@@ -1004,7 +1016,7 @@ class CaptionEngine(private val context: Context) {
         }
     }
 
-    /** ~100 ms of audio per WebSocket message, as the Live API asks for. */
+    /** ~50 ms of audio per WebSocket message: the sooner a chunk leaves, the sooner the server hears it. */
     private fun flushLiveBatch(batch: ByteArrayOutputStream, force: Boolean = false) {
         if (batch.size() == 0) return
         if (!force && batch.size() < LIVE_BATCH_BYTES) return
@@ -1042,6 +1054,9 @@ class CaptionEngine(private val context: Context) {
     private fun startLiveWorker() {
         if (liveWorker != null) return
         liveWorker = scope.launch {
+            // Interim lines are translated on their own coroutine so a translation in flight
+            // never holds back the final transcript behind it.
+            launch { consumePartialRequests() }
             while (isActive) {
                 val event: GeminiLiveProtocol.Event? = try {
                     liveEvents.poll(200, TimeUnit.MILLISECONDS)
@@ -1051,6 +1066,7 @@ class CaptionEngine(private val context: Context) {
                 if (event == null) continue
                 if (!active) break
                 when (event) {
+                    is GeminiLiveProtocol.Event.InterimTranscript -> onLiveInterim(event.text)
                     is GeminiLiveProtocol.Event.Transcript -> onLiveTranscript(event.text)
                     is GeminiLiveProtocol.Event.ModelText -> onLiveModelText(event.text)
                     is GeminiLiveProtocol.Event.TurnComplete -> commitLiveSubtitle()
@@ -1060,12 +1076,42 @@ class CaptionEngine(private val context: Context) {
         }
     }
 
+    /**
+     * A transcript of speech that is still going on. Translating every piece would be wasteful
+     * and flicker, so [PartialSubtitleGate] picks the moments (~380 ms apart) and the newest
+     * piece wins over any older one still waiting to be translated.
+     */
+    private fun onLiveInterim(raw: String) {
+        val cleaned = cleanSource(raw)
+        if (cleaned.isEmpty()) return
+        // Drop the line that was already finalized if the server repeats it at the front.
+        val source = PartialSubtitleGate.dropPreviouslyHeard(cleaned, lastLiveSource)
+        if (source.isEmpty()) return
+        val due = livePartialGate.accept(source, android.os.SystemClock.elapsedRealtime()) ?: return
+        partialRequests.trySend(liveTurnId to due)
+    }
+
+    /** Draws the Korean of an unfinished sentence as the newest line, until the final one lands. */
+    private suspend fun consumePartialRequests() {
+        for ((turn, source) in partialRequests) {
+            if (!active) break
+            if (turn != liveTurnId) continue          // final line already replaced it
+            val korean = translateLive(source)
+            if (korean.isBlank() || !active) continue
+            if (turn != liveTurnId) continue
+            postLines(currentLines(korean))
+        }
+    }
+
     /** A finalized transcript in English or Japanese: translate it and show it as a line. */
     private fun onLiveTranscript(raw: String) {
         val source = cleanSource(raw)
         if (source.isEmpty()) return
         if (source == lastLiveSource) return
         lastLiveSource = source
+        // The line is final now: drop the half-sentence and its place on screen.
+        liveTurnId++
+        livePartialGate.reset()
 
         val korean = translateLive(source)
         if (korean.isBlank()) return
@@ -1105,6 +1151,8 @@ class CaptionEngine(private val context: Context) {
             liveSubtitle.setLength(0)
             value
         }
+        livePartialGate.reset()
+        liveTurnId++
         if (text.isBlank()) return
         addLine(text)
         postLines(currentLines(null))
@@ -1116,7 +1164,8 @@ class CaptionEngine(private val context: Context) {
             ?: liveTranslators.values.firstOrNull()
             ?: return ""
         return try {
-            Tasks.await(client.translate(source)).trim()
+            // ML Kit translators are shared by the capture loop and the interim coroutine.
+            synchronized(translateLock) { Tasks.await(client.translate(source)).trim() }
         } catch (e: Exception) {
             Log.w(TAG, "live translate failed", e)
             ""
@@ -1230,6 +1279,8 @@ class CaptionEngine(private val context: Context) {
         chunkQueue.clear()
         segmentQueue.clear()
         liveEvents.clear()
+        livePartialGate.reset()
+        liveTurnId++
         liveGate?.reset()
         closeLive()
         releaseAudio()
@@ -1293,7 +1344,7 @@ class CaptionEngine(private val context: Context) {
 
         /** Gemini Live: how long setup may take, audio per message, reconnect attempts. */
         private const val LIVE_SETUP_TIMEOUT_MS = 12_000L
-        private const val LIVE_BATCH_BYTES = 3_200 // 100 ms of 16 kHz 16-bit mono
+        private const val LIVE_BATCH_BYTES = 1_600 // 50 ms of 16 kHz 16-bit mono
         private const val LIVE_RECONNECT_ATTEMPTS = 4
 
         private val tagPattern = Regex("<\\|[^|]*\\|>")

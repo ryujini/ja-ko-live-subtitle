@@ -13,7 +13,7 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="일한 실시간 자막"
+            android:text="일영 한글자막"
             android:textColor="@color/ink"
             android:textSize="26sp"
             android:textStyle="bold" />
@@ -22,7 +22,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:text="휴대폰에서 재생되는 일본어 소리를 한국어 자막으로 화면에 띄웁니다. 자막 상자는 손가락으로 끌어서 원하는 위치에 둘 수 있습니다."
+            android:text="휴대폰에서 재생되는 일본어·영어 소리를 한국어 자막으로 화면에 띄웁니다. 자막 상자는 손가락으로 끌어서 원하는 위치에 둘 수 있습니다."
             android:textColor="@color/muted"
             android:textSize="14sp"
             android:lineSpacingExtra="3dp" />
