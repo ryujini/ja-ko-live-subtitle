@@ -15,6 +15,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Read APP_VERSION from Gradle
+        run: |
+          VER=$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "APP_VERSION=$VER" >> "$GITHUB_ENV"
+          echo "Detected APP_VERSION=$VER"
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -31,33 +37,62 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Build debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace
+      - name: Decode release signing key
+        env:
+          SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+          SIGNING_STORE_PASS: ${{ secrets.SIGNING_STORE_PASS }}
+          SIGNING_ALIAS: ${{ secrets.SIGNING_ALIAS }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASS: ${{ secrets.SIGNING_KEY_PASS }}
+        run: |
+          set -e
+          if [ -z "$SIGNING_KEYSTORE_B64" ]; then
+            echo "::warning::SIGNING_KEYSTORE_B64 secret 이 없습니다. debug 키로 서명됩니다."
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/signing"
+          RAW="$RUNNER_TEMP/signing/release.keystore"
+          printf '%s' "$SIGNING_KEYSTORE_B64" | base64 -d > "$RAW"
+          TYPE=$(keytool -list -keystore "$RAW" -storepass "$SIGNING_STORE_PASS" 2>/dev/null | sed -n 's/^Keystore type: *//p' | head -1)
+          if [ "$TYPE" = "JKS" ]; then
+            FINAL="$RUNNER_TEMP/signing/release.jks"
+          else
+            FINAL="$RUNNER_TEMP/signing/release.p12"
+          fi
+          mv "$RAW" "$FINAL"
+          echo "SIGNING_KEY_FILE=$FINAL" >> "$GITHUB_ENV"
+
+      - name: Unit tests
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: gradle :app:testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Build signed release APK
+        env:
+          SIGNING_ALIAS: ${{ secrets.SIGNING_ALIAS }}
+          SIGNING_STORE_PASS: ${{ secrets.SIGNING_STORE_PASS }}
+          SIGNING_KEY_PASS: ${{ secrets.SIGNING_KEY_PASS }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: gradle assembleRelease --no-daemon --stacktrace
 
       - name: Collect APK
         run: |
           mkdir -p out
-          cp app/build/outputs/apk/debug/app-debug.apk out/ja-ko-live-subtitle-v1.0.0.apk
+          cp app/build/outputs/apk/release/app-release.apk "out/ja-ko-live-subtitle-v${APP_VERSION}.apk"
           ls -l out
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: ja-ko-live-subtitle-apk
-          path: out/ja-ko-live-subtitle-v1.0.0.apk
+          path: out/ja-ko-live-subtitle-v${{ env.APP_VERSION }}.apk
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: 일한 실시간 자막 v1.0.0
+          tag_name: v${{ env.APP_VERSION }}
+          name: 일영 한글자막 v${{ env.APP_VERSION }}
           body: |
-            일본어 소리를 폰 안에서 인식해 화면 하단에 한국어 자막 3줄로 보여 주는 앱입니다.
-
-            - 완전 무료: API 키 없이 폰 안에서 음성 인식(Vosk) + 번역(ML Kit) 처리
-            - 상단 작은 바: 시작 / 일시정지 / 종료
-            - 하단 반투명 박스: 한국어 자막 최대 3줄
-
-            설치 후 첫 실행 때 일본어 인식 모델(약 48MB)을 한 번 내려받습니다.
-          files: out/ja-ko-live-subtitle-v1.0.0.apk
+            일영 한글자막 v${{ env.APP_VERSION }} 릴리스입니다.
+          files: out/ja-ko-live-subtitle-v${{ env.APP_VERSION }}.apk
           fail_on_unmatched_files: true
