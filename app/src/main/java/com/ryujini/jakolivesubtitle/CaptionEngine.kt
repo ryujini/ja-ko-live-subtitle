@@ -179,7 +179,13 @@ class CaptionEngine(private val context: Context) {
     fun resume() {
         if (!active) return
         paused = false
-        postStatus("듣는 중 · ${if (mode == Prefs.Mode.OFFLINE) "오프라인 (SenseVoice)" else mode.label} — 일본어 소리를 재생하세요")
+        postStatus(
+            when (mode) {
+                Prefs.Mode.OFFLINE -> "듣는 중 · 오프라인 (SenseVoice) — 일본어 소리를 재생하세요"
+                Prefs.Mode.GEMINI -> "듣는 중 · Gemini 실시간 — 영어/일본어 소리를 재생하세요"
+                Prefs.Mode.OPENAI -> "듣는 중 · ${mode.label} — 일본어 소리를 재생하세요"
+            }
+        )
     }
 
     /** User asked to stop: no onStopped callback. */
