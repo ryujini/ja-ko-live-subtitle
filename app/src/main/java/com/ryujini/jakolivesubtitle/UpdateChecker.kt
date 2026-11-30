@@ -108,7 +108,7 @@ object UpdateChecker {
                 assetBytes = apk.third
             )
         } catch (e: Exception) {
-            Log.w(TAG, "release json unreadable", e)
+            // A malformed body is reported as "no release"; the caller shows a short message.
             null
         }
     }
