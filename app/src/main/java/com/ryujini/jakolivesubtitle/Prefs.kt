@@ -45,6 +45,25 @@ object Prefs {
         }
     }
 
+    /**
+     * v1.3.5: 자막을 화면에 어떻게 띄울지.
+     *
+     *  - [COMPLETE] (기본) — 말하는 중인 조각은 화면에 올리지 않고 모아 두었다가, 문장이
+     *    끝나면 번역된 완성 문장만 한 줄씩 또박또박 띄웁니다. 글자가 중간에 바뀌지 않습니다.
+     *  - [STREAM] — 예전처럼 들어오는 즉시 조금씩 보여 줍니다(문장이 완성되기 전이라 글자가
+     *    바뀔 수 있습니다).
+     */
+    enum class SubtitleStyle(val id: String, val label: String) {
+        COMPLETE("complete", "완성 문장만 보기"),
+        STREAM("stream", "실시간 스트리밍");
+
+        companion object {
+            /** 저장된 값이 없으면 완성 문장 모드(기본 ON)입니다. */
+            fun from(id: String?): SubtitleStyle =
+                entries.firstOrNull { it.id == id } ?: COMPLETE
+        }
+    }
+
     private const val FILE = "jako_settings"
 
     private fun sp(context: Context) =
@@ -62,6 +81,13 @@ object Prefs {
 
     fun setOfflineBackend(context: Context, backend: OfflineBackend) {
         sp(context).edit().putString("offline_backend", backend.id).apply()
+    }
+
+    fun subtitleStyle(context: Context): SubtitleStyle =
+        SubtitleStyle.from(sp(context).getString("subtitle_style", null))
+
+    fun setSubtitleStyle(context: Context, style: SubtitleStyle) {
+        sp(context).edit().putString("subtitle_style", style.id).apply()
     }
 
     /** Exactly what the user typed/saved. Empty when they never entered a key. */

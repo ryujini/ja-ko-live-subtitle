@@ -136,6 +136,54 @@
             android:textColor="@color/muted"
             android:textSize="12sp" />
 
+        <!-- v1.3.5: 자막 표시 방식 (완성 문장 / 실시간 스트리밍) -->
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:text="자막 표시 방식"
+            android:textColor="@color/ink"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <RadioGroup
+            android:id="@+id/subtitleStyleGroup"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:orientation="vertical">
+
+            <RadioButton
+                android:id="@+id/radioComplete"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:paddingTop="6dp"
+                android:paddingBottom="6dp"
+                android:text="완성 문장만 보기 (기본)"
+                android:textColor="@color/ink"
+                android:textSize="14sp" />
+
+            <RadioButton
+                android:id="@+id/radioStream"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:paddingTop="6dp"
+                android:paddingBottom="6dp"
+                android:text="실시간 스트리밍 (말하는 즉시 조금씩)"
+                android:textColor="@color/ink"
+                android:textSize="14sp" />
+
+        </RadioGroup>
+
+        <TextView
+            android:id="@+id/subtitleStyleNote"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:lineSpacingExtra="3dp"
+            android:textColor="@color/muted"
+            android:textSize="12sp" />
+
         <!-- 준비 사항 -->
         <TextView
             android:layout_width="match_parent"

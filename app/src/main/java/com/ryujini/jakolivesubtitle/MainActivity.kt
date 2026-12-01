@@ -45,6 +45,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var engineGroup: RadioGroup
     private lateinit var offlineGroup: RadioGroup
     private lateinit var offlineNote: TextView
+    private lateinit var subtitleStyleGroup: RadioGroup
+    private lateinit var subtitleStyleNote: TextView
     private lateinit var keyRow: View
     private lateinit var apiKeyInput: EditText
     private lateinit var toggleKeyButton: Button
@@ -66,6 +68,7 @@ class MainActivity : AppCompatActivity() {
 
     private var currentMode: Prefs.Mode = Prefs.Mode.OFFLINE
     private var currentBackend: Prefs.OfflineBackend = Prefs.OfflineBackend.SPEECH
+    private var currentStyle: Prefs.SubtitleStyle = Prefs.SubtitleStyle.COMPLETE
     private var keyVisible = false
     private var advancedOpen = false
     private var waitingForOverlayPermission = false
@@ -135,6 +138,8 @@ class MainActivity : AppCompatActivity() {
         engineGroup = findViewById(R.id.engineGroup)
         offlineGroup = findViewById(R.id.offlineBackendGroup)
         offlineNote = findViewById(R.id.offlineNote)
+        subtitleStyleGroup = findViewById(R.id.subtitleStyleGroup)
+        subtitleStyleNote = findViewById(R.id.subtitleStyleNote)
         keyRow = findViewById(R.id.keyRow)
         apiKeyInput = findViewById(R.id.apiKeyInput)
         toggleKeyButton = findViewById(R.id.toggleKey)
@@ -192,8 +197,10 @@ class MainActivity : AppCompatActivity() {
     private fun setUpEngineSettings() {
         currentMode = Prefs.mode(this)
         currentBackend = Prefs.offlineBackend(this)
+        currentStyle = Prefs.subtitleStyle(this)
         engineGroup.check(radioIdFor(currentMode))
         offlineGroup.check(backendRadioId(currentBackend))
+        subtitleStyleGroup.check(styleRadioId(currentStyle))
         // Only the optional key field stays folded.
         setAdvancedOpen(false, fromUser = false)
 
@@ -243,8 +250,25 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // v1.3.5: 자막 표시 방식 — 완성 문장만 보기(기본) / 실시간 스트리밍.
+        // 자막 엔진이 문장마다 이 설정을 읽으므로, 켜 둔 상태에서도 다음 문장부터 바로 바뀝니다.
+        subtitleStyleGroup.setOnCheckedChangeListener { _, checkedId ->
+            val style = when (checkedId) {
+                R.id.radioStream -> Prefs.SubtitleStyle.STREAM
+                else -> Prefs.SubtitleStyle.COMPLETE
+            }
+            if (style == currentStyle) return@setOnCheckedChangeListener
+            currentStyle = style
+            Prefs.setSubtitleStyle(this, style)
+            refreshStyleUi()
+            if (SubtitleService.isRunning) {
+                toast("바뀐 자막 표시 방식이 곧바로 적용됩니다")
+            }
+        }
+
         applyKeyVisibility()
         refreshEngineUi()
+        refreshStyleUi()
     }
 
     private fun setAdvancedOpen(open: Boolean, fromUser: Boolean = true) {
@@ -269,6 +293,20 @@ class MainActivity : AppCompatActivity() {
     private fun backendRadioId(backend: Prefs.OfflineBackend): Int = when (backend) {
         Prefs.OfflineBackend.SPEECH -> R.id.radioSpeech
         Prefs.OfflineBackend.SENSE_VOICE -> R.id.radioSenseVoice
+    }
+
+    private fun styleRadioId(style: Prefs.SubtitleStyle): Int = when (style) {
+        Prefs.SubtitleStyle.COMPLETE -> R.id.radioComplete
+        Prefs.SubtitleStyle.STREAM -> R.id.radioStream
+    }
+
+    private fun refreshStyleUi() {
+        subtitleStyleNote.text = when (currentStyle) {
+            Prefs.SubtitleStyle.COMPLETE ->
+                "말이 끝난 문장만 번역해서 한 줄씩 또박또박 띄웁니다. 화면의 글자가 중간에 바뀌지 않습니다(문장이 끝난 뒤라 조금 늦게 나옵니다)."
+            Prefs.SubtitleStyle.STREAM ->
+                "말하는 동안에도 번역된 자막이 조금씩 먼저 뜹니다. 문장이 아직 완성되기 전이라 글자가 바뀔 수 있습니다."
+        }
     }
 
     private fun applyKeyVisibility() {

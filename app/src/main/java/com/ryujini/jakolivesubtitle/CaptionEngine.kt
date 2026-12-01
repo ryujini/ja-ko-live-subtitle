@@ -110,6 +110,12 @@ class CaptionEngine(private val context: Context) {
     @Volatile
     private var lastLiveSource = ""
 
+    // v1.3.5: 「완성 문장만 보기」 모드 — 말하는 중인 조각은 화면에 올리지 않고 여기에만 모았다가,
+    // 문장이 끝났을 때(또는 발화가 끝났을 때) 완성된 문장만 한 줄씩 띄웁니다.
+    // liveSentenceBuffer = 원문(영어/일본어)용, liveKoreanBuffer = 모델이 바로 쓴 한국어 자막용.
+    private val liveSentenceBuffer = CompleteSentenceBuffer()
+    private val liveKoreanBuffer = CompleteSentenceBuffer()
+
     // v1.3.2 온디바이스: 안드로이드 SpeechRecognizer 로 재생 소리를 바로 받아씁니다.
     private var speechEngine: AndroidSpeechEngine? = null
     @Volatile
@@ -164,6 +170,8 @@ class CaptionEngine(private val context: Context) {
         synchronized(lines) { lines.clear() }
         lastJapanese = ""
         lastLiveSource = ""
+        liveSentenceBuffer.startTurn()
+        liveKoreanBuffer.startTurn()
         speechUnavailableReason = ""
         liveConnectMs = 0L
         postLines(emptyList())
@@ -471,6 +479,8 @@ class CaptionEngine(private val context: Context) {
 
     /** A Japanese sentence the phone's recognizer is still writing: draw its Korean early. */
     private fun onSpeechPartial(raw: String) {
+        // v1.3.5: 완성 문장 모드에서는 반문장을 띄우지 않습니다(확정 문장만 한 줄씩).
+        if (completeMode()) return
         val cleaned = cleanSource(raw)
         if (cleaned.isEmpty()) return
         val source = PartialSubtitleGate.dropPreviouslyHeard(cleaned, lastLiveSource)
@@ -1318,6 +1328,13 @@ class CaptionEngine(private val context: Context) {
      * piece wins over any older one still waiting to be translated.
      */
     private fun onLiveInterim(raw: String) {
+        if (completeMode()) {
+            // v1.3.5 완성 문장 모드: 중간 조각은 화면에 덮어쓰지 않고 버퍼에만 모읍니다.
+            val cleaned = cleanSourceForSentence(raw)
+            if (cleaned.isEmpty()) return
+            for (sentence in liveSentenceBuffer.accept(cleaned)) enqueueSourceLine(sentence)
+            return
+        }
         val cleaned = cleanSource(raw)
         if (cleaned.isEmpty()) return
         // Drop the line that was already finalized if the server repeats it at the front.
@@ -1341,6 +1358,17 @@ class CaptionEngine(private val context: Context) {
 
     /** A finalized transcript in English or Japanese: queue it for translation. */
     private fun onLiveTranscript(raw: String) {
+        if (completeMode()) {
+            val cleaned = cleanSourceForSentence(raw)
+            if (!cleaned.isEmpty()) {
+                for (sentence in liveSentenceBuffer.accept(cleaned)) enqueueSourceLine(sentence)
+            }
+            // 확정된 발화이므로 남은 글자도 더 기다리지 않고 한 문장으로 내보냅니다.
+            for (sentence in liveSentenceBuffer.flush()) enqueueSourceLine(sentence)
+            liveTurnId++
+            livePartialGate.reset()
+            return
+        }
         val source = cleanSource(raw)
         if (source.isEmpty()) return
         if (source == lastLiveSource) return
@@ -1352,11 +1380,40 @@ class CaptionEngine(private val context: Context) {
         finalRequests.trySend(source)
     }
 
+    /**
+     * v1.3.5: "완성 문장만 보기" 모드인지. 설정에서 바꾸면 다음 문장부터 바로 적용되도록
+     * 이벤트를 처리할 때마다 읽습니다(SharedPreferences 는 메모리 값을 읽으므로 가볍습니다).
+     */
+    private fun completeMode(): Boolean =
+        Prefs.subtitleStyle(context) == Prefs.SubtitleStyle.COMPLETE
+
+    /** 완성된 원문 한 문장을 번역 작업줄에 넣습니다. 화면에는 번역된 한국어만 한 줄씩 올라갑니다. */
+    private fun enqueueSourceLine(sentence: String) {
+        val source = cleanSource(sentence)
+        if (source.isEmpty()) return
+        if (source == lastLiveSource) return
+        lastLiveSource = source
+        startTranslateWorker()
+        finalRequests.trySend(source)
+    }
+
+    /** 모델이 바로 쓴 한국어 자막 한 문장을 화면에 더합니다. */
+    private fun postKoreanLine(line: String) {
+        if (line.isBlank() || !active) return
+        addLine(line)
+        postLines(currentLines(null))
+    }
+
     /** Text the model itself produced (the subtitle-agent profile writes Korean directly). */
     private fun onLiveModelText(text: String) {
         if (!koreanPattern.containsMatchIn(text)) {
             // A non-Korean model turn: treat it like a transcript instead.
             onLiveTranscript(text)
+            return
+        }
+        if (completeMode()) {
+            // v1.3.5: 모델이 스스로 쓴 한국어 자막도 문장이 끝날 때까지 모아 둡니다.
+            for (line in liveKoreanBuffer.accept(text)) postKoreanLine(line)
             return
         }
         synchronized(liveSubtitle) {
@@ -1379,6 +1436,16 @@ class CaptionEngine(private val context: Context) {
     }
 
     private fun commitLiveSubtitle() {
+        if (completeMode()) {
+            // 발화가 끝났습니다: 남은 원문/한국어를 완성 문장으로 떨어뜨리고 다음 발화를 준비합니다.
+            for (sentence in liveSentenceBuffer.flush()) enqueueSourceLine(sentence)
+            for (line in liveKoreanBuffer.flush()) postKoreanLine(line)
+            liveSentenceBuffer.startTurn()
+            liveKoreanBuffer.startTurn()
+            livePartialGate.reset()
+            liveTurnId++
+            return
+        }
         val text = synchronized(liveSubtitle) {
             val value = liveSubtitle.toString()
             liveSubtitle.setLength(0)
@@ -1386,6 +1453,9 @@ class CaptionEngine(private val context: Context) {
         }
         livePartialGate.reset()
         liveTurnId++
+        // 모드를 오가도 섞이지 않도록 버퍼도 함께 비웁니다.
+        liveSentenceBuffer.startTurn()
+        liveKoreanBuffer.startTurn()
         if (text.isBlank()) return
         addLine(text)
         postLines(currentLines(null))
@@ -1432,6 +1502,22 @@ class CaptionEngine(private val context: Context) {
         if (bracketsOnly.matches(text)) return ""
         if (!japanesePattern.containsMatchIn(text) && !latinPattern.containsMatchIn(text)) return ""
         return text.take(200)
+    }
+
+    /**
+     * v1.3.5: 완성 문장 모드에서 문장 조립기에 넣을 원문 다듬기.
+     * 문장이 끝났는지 판단해야 하므로 [cleanSource] 와 달리 **끝 문장부호를 지우지 않습니다.**
+     */
+    private fun cleanSourceForSentence(raw: String): String {
+        if (raw.isBlank()) return ""
+        var text = tagPattern.replace(raw, " ")
+        text = text.replace(Regex("\\s+"), " ").trim()
+        text = text.trimStart('、', ',', ' ', '\n')
+        // 한 글자 조각도 버리지 않습니다(증분형 중간 자막의 첫 조각이 잘리지 않도록).
+        if (text.isEmpty()) return ""
+        if (bracketsOnly.matches(text)) return ""
+        if (!japanesePattern.containsMatchIn(text) && !latinPattern.containsMatchIn(text)) return ""
+        return text.take(600)
     }
 
     private fun closeLive() {
