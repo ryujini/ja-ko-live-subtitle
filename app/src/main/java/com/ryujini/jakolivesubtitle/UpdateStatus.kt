@@ -119,6 +119,15 @@ object UpdateStatus {
         this.version = prefs.getString(KEY_VERSION, "") ?: ""
         this.percent = 100
         this.phase = Phase.READY
+        // 이미 설치해서 지금 버전이 더 새롭다면 예전 파일 이야기는 치웁니다.
+        if (!UpdateChecker.isNewer(this.version, BuildConfig.VERSION_NAME)) {
+            this.phase = Phase.IDLE
+            this.apkPath = null
+            this.version = ""
+            this.percent = 0
+            prefs.edit().clear().apply()
+            return
+        }
         notifyListeners()
     }
 }
