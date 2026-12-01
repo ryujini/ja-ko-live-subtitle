@@ -5,6 +5,7 @@ import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okio.ByteString
+import okio.ByteString.Companion.encodeUtf8
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -25,6 +26,9 @@ import java.util.concurrent.TimeUnit
  * cannot come back unnoticed.
  */
 class GeminiLiveClientTest {
+
+    /** UTF-8 JSON as the binary WebSocket frame the Live API actually uses. */
+    private fun binary(json: String): ByteString = json.encodeUtf8()
 
     private lateinit var server: MockWebServer
 
@@ -104,7 +108,7 @@ class GeminiLiveClientTest {
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     setupSent = text
                     // Exactly what the service does: UTF-8 JSON inside a BINARY frame.
-                    webSocket.send(ByteString.encodeUtf8("""{"setupComplete":{}}"""))
+                    webSocket.send(binary("""{"setupComplete":{}}"""))
                 }
             })
         )
@@ -131,19 +135,19 @@ class GeminiLiveClientTest {
         server.enqueue(
             MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                 override fun onMessage(webSocket: WebSocket, text: String) {
-                    webSocket.send(ByteString.encodeUtf8("""{"setupComplete":{}}"""))
+                    webSocket.send(binary("""{"setupComplete":{}}"""))
                     webSocket.send(
-                        ByteString.encodeUtf8(
+                        binary(
                             """{"serverContent":{"interimInputTranscription":{"text":"いや、そんな"}}}"""
                         )
                     )
                     webSocket.send(
-                        ByteString.encodeUtf8(
+                        binary(
                             """{"serverContent":{"inputTranscription":{"text":"いや、そんなはずはない。"}}}"""
                         )
                     )
                     webSocket.send(
-                        ByteString.encodeUtf8("""{"serverContent":{"generationComplete":true}}""")
+                        binary("""{"serverContent":{"generationComplete":true}}""")
                     )
                 }
             })
@@ -209,7 +213,7 @@ class GeminiLiveClientTest {
             MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     webSocket.send(
-                        ByteString.encodeUtf8(
+                        binary(
                             """{"error":{"code":1007,"message":"Request contains an invalid argument."}}"""
                         )
                     )
