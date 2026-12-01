@@ -8,7 +8,6 @@ import android.util.Log
 import androidx.core.content.FileProvider
 import org.json.JSONObject
 import java.io.File
-import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -148,74 +147,6 @@ object UpdateChecker {
         } finally {
             conn.disconnect()
         }
-    }
-
-    /**
-     * Downloads the release APK into `cacheDir/updates` (resumes a partial file). Returns the
-     * file, or null when the transfer failed.
-     */
-    fun download(context: Context, release: Release, onProgress: (Int) -> Unit = {}): File? {
-        val dir = File(context.cacheDir, "updates").apply { mkdirs() }
-        val target = File(dir, release.assetName.ifBlank { "update.apk" })
-        var have = if (target.isFile) target.length() else 0L
-        if (release.assetBytes > 0 && have == release.assetBytes) {
-            onProgress(100)
-            return target
-        }
-        if (release.assetBytes > 0 && have > release.assetBytes) {
-            target.delete()
-            have = 0
-        }
-        var conn: HttpURLConnection? = null
-        try {
-            conn = (URL(release.assetUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 20_000
-                readTimeout = 60_000
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "JaKoLiveSubtitle/${BuildConfig.VERSION_NAME}")
-                if (have > 0) setRequestProperty("Range", "bytes=$have-")
-            }
-            val code = conn.responseCode
-            if (code == HttpURLConnection.HTTP_OK) {
-                have = 0
-            } else if (code != HttpURLConnection.HTTP_PARTIAL) {
-                Log.e(TAG, "download http $code")
-                return null
-            }
-            val total = if (release.assetBytes > 0) release.assetBytes else conn.contentLengthLong + have
-            conn.inputStream.use { input ->
-                FileOutputStream(target, have > 0).use { out ->
-                    val buffer = ByteArray(128 * 1024)
-                    var copied = have
-                    var lastPercent = -1
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        out.write(buffer, 0, read)
-                        copied += read
-                        if (total > 0) {
-                            val percent = ((copied * 100) / total).toInt().coerceIn(0, 100)
-                            if (percent != lastPercent) {
-                                lastPercent = percent
-                                onProgress(percent)
-                            }
-                        }
-                    }
-                    out.flush()
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "download failed", e)
-            return null
-        } finally {
-            conn?.disconnect()
-        }
-        if (release.assetBytes > 0 && target.length() < release.assetBytes) {
-            Log.w(TAG, "incomplete update download ${target.length()} / ${release.assetBytes}")
-            return null
-        }
-        onProgress(100)
-        return target
     }
 
     // ------------------------------------------------------------------ install

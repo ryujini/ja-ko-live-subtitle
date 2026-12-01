@@ -119,4 +119,15 @@ object Prefs {
     fun saveOverlayPosition(context: Context, x: Int, y: Int) {
         sp(context).edit().putInt("overlay_x", x).putInt("overlay_y", y).apply()
     }
+
+    /**
+     * v1.3.4: 앱을 켜면 새 버전을 조용히 미리 받아 두고, 다진 뒤에 "지금 업데이트할까요?"
+     * 창을 띄웁니다. 사용자가 '나중에'를 누른 버전은 그 버전에 대해서는 다시 묻지 않습니다.
+     */
+    fun skippedUpdateVersion(context: Context): String =
+        sp(context).getString("skipped_update", "") ?: ""
+
+    fun setSkippedUpdateVersion(context: Context, version: String) {
+        sp(context).edit().putString("skipped_update", version).apply()
+    }
 }

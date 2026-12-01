@@ -71,10 +71,19 @@ class MainActivity : AppCompatActivity() {
     private var waitingForOverlayPermission = false
 
     // v1.3.2 업데이트: 확인 -> 내려받기 -> 설치
+    // v1.3.4: 내려받기는 UpdateService(포그라운드)가 맡고, 화면은 UpdateStatus 만 읽습니다.
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var pendingUpdate: UpdateChecker.Release? = null
     private var updateBusy = false
     private var waitingForInstallPermission = false
+    private var autoInstallPath: String? = null
+
+    // v1.3.4: 앱을 켜면 새 버전을 조용히 미리 받아 두고, 다 받으면 "업데이트할까요?" 를 묻습니다.
+    private var readyDialogVersion: String? = null
+    private var pendingReadyApkPath: String? = null
+    private var autoCheckedUpdate = false
+    /** 이번 세션에서 사용자가 직접 '업데이트 설치'를 눌러 시작한 내려받기인지. */
+    private var userStartedDownload = false
 
     private val captureLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -99,6 +108,11 @@ class MainActivity : AppCompatActivity() {
                     "권한이 거부되었습니다: " + denied.joinToString(", ") { it.substringAfterLast('.') }
             }
         }
+
+    // 포그라운드 서비스가 내려받기 상태를 바꿀 때마다 화면을 갱신합니다.
+    private val updateStatusListener: () -> Unit = {
+        runOnUiThread { onUpdateStatusChanged(autoInstall = true) }
+    }
 
     private val exitReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -140,11 +154,22 @@ class MainActivity : AppCompatActivity() {
         modelDownloadButton.setOnClickListener { confirmSharedModelDownload() }
         modelImportButton.setOnClickListener { pickSharedModelFile() }
         updateButton.setOnClickListener {
+            val ready = UpdateStatus.apkPath?.let { File(it) }
+            if (UpdateStatus.phase == UpdateStatus.Phase.READY && ready != null && ready.isFile) {
+                installReadyApk(ready)
+                return@setOnClickListener
+            }
             val release = pendingUpdate
             if (release != null) installUpdate(release) else checkForUpdate()
         }
         versionText.text =
             "현재 버전 v${BuildConfig.VERSION_NAME} (versionCode ${BuildConfig.VERSION_CODE})"
+
+        UpdateStatus.addListener(updateStatusListener)
+        UpdateStatus.restore(this)
+
+        // 첫 화면이 그려진 다음 조용히 확인합니다(인터넷이 느려도 화면은 바로 뜨게).
+        updateState.post { autoCheckForUpdate() }
 
         Prefs.migrateToKeyFreeDefault(this)
         setUpEngineSettings()
@@ -538,6 +563,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun installUpdate(release: UpdateChecker.Release) {
+        // 이미 받아 둔 APK 가 있으면 내려받지 않고 바로 설치 화면을 엽니다.
+        val cached = UpdateDownloader.cachedApk(this, release)
+        if (cached != null) {
+            launchInstaller(cached)
+            return
+        }
         if (!UpdateChecker.canInstall(this)) {
             waitingForInstallPermission = true
             updateState.text =
@@ -549,24 +580,174 @@ class MainActivity : AppCompatActivity() {
             }
             return
         }
-        if (updateBusy) return
+        if (updateBusy || UpdateStatus.phase == UpdateStatus.Phase.DOWNLOADING) return
+        // 안드로이드 13+ 는 알림 권한이 있어야 진행률·완료 알림이 보입니다.
+        requestNotificationPermissionIfNeeded()
+        userStartedDownload = true
         updateBusy = true
         updateButton.isEnabled = false
-        updateState.text = "내려받는 중… 0%"
-        uiScope.launch {
-            val apk = UpdateChecker.download(applicationContext, release) { percent ->
-                runOnUiThread { updateState.text = "내려받는 중… $percent%" }
+        updateButton.text = "내려받는 중…"
+        updateState.text =
+            "v${release.version} 내려받는 중… 0% — 다른 앱으로 가거나 화면을 꺼도 계속됩니다."
+        autoInstallPath = null
+        try {
+            UpdateService.start(this, release)
+        } catch (e: Exception) {
+            updateBusy = false
+            updateButton.isEnabled = true
+            updateButton.text = "다시 시도"
+            updateState.text = "⚠ 백그라운드 내려받기를 시작하지 못했습니다: ${e.message}"
+        }
+    }
+
+    /**
+     * 서비스가 상태를 바꿨을 때. 내려받는 중이면 진행률을, 끝났으면 곧바로 설치 화면을 엽니다
+     * (앱이 화면 앞에 있을 때만 — 백그라운드에서는 '준비 완료' 알림이 그 역할을 합니다).
+     */
+    private fun onUpdateStatusChanged(autoInstall: Boolean) {
+        when (UpdateStatus.phase) {
+            UpdateStatus.Phase.DOWNLOADING -> {
+                updateBusy = true
+                updateButton.isEnabled = false
+                updateButton.text = "내려받는 중…"
+                updateState.text = "v${UpdateStatus.version} 내려받는 중… ${UpdateStatus.percent}%" +
+                    "\n다른 앱으로 가거나 화면을 꺼도 계속됩니다."
             }
-            runOnUiThread {
+
+            UpdateStatus.Phase.READY -> {
                 updateBusy = false
                 updateButton.isEnabled = true
-                if (apk == null) {
-                    updateState.text = "⚠ 다운로드에 실패했습니다 — 잠시 뒤 다시 시도해 주세요."
+                updateButton.text = "설치 화면 열기"
+                val path = UpdateStatus.apkPath
+                val file = path?.let { File(it) }
+                if (file == null || !file.isFile) {
+                    updateState.text = "⚠ 내려받은 파일을 찾지 못했습니다 — 다시 시도해 주세요."
                     updateButton.text = "다시 시도"
-                    return@runOnUiThread
+                    return
                 }
-                launchInstaller(apk)
+                updateState.text = if (autoInstall) {
+                    "내려받기 완료 — 설치 화면을 엽니다. '설치'를 눌러 마무리해 주세요."
+                } else {
+                    "내려받기 완료 — '설치 화면 열기'를 누르면 바로 설치합니다."
+                }
+                // 사용자가 직접 시작한 내려받기가 아니면(미리 받기·이전에 받아 둔 것) 먼저 물어봅니다.
+                if (!userStartedDownload) {
+                    offerReadyUpdate(file)
+                    return
+                }
+                if (!autoInstall) return
+                if (path == autoInstallPath) return
+                if (UpdateChecker.canInstall(this)) {
+                    autoInstallPath = path
+                    launchInstaller(file)
+                }
             }
+
+            UpdateStatus.Phase.FAILED -> {
+                updateBusy = false
+                updateButton.isEnabled = true
+                updateButton.text = "다시 시도"
+                val why = UpdateStatus.message.ifBlank { "내려받기에 실패했습니다" }
+                updateState.text = "⚠ $why — 잠시 뒤 다시 시도해 주세요."
+            }
+
+            UpdateStatus.Phase.IDLE -> Unit
+        }
+    }
+
+    /**
+     * v1.3.4: 앱을 켜자마자 최신 릴리스만 조용히 확인하고, 새 버전이 있으면 사용자 조작 없이
+     * 백그라운드로 미리 받아 둡니다. 다 받으면 [offerReadyUpdate] 가 "지금 업데이트할까요?" 를 띄웁니다.
+     */
+    private fun autoCheckForUpdate() {
+        if (autoCheckedUpdate) return
+        autoCheckedUpdate = true
+        when (UpdateStatus.phase) {
+            UpdateStatus.Phase.DOWNLOADING -> {
+                onUpdateStatusChanged(autoInstall = false)
+                return
+            }
+
+            UpdateStatus.Phase.READY -> {
+                val file = UpdateStatus.apkPath?.let { File(it) }
+                if (file != null && file.isFile) offerReadyUpdate(file)
+                return
+            }
+
+            else -> Unit
+        }
+        uiScope.launch {
+            val result = UpdateChecker.check(BuildConfig.VERSION_NAME)
+            runOnUiThread {
+                if (result !is UpdateChecker.Result.Available) return@runOnUiThread
+                val release = result.release
+                if (!UpdateChecker.isNewer(release.version, BuildConfig.VERSION_NAME)) return@runOnUiThread
+                // '나중에'를 눌러 둔 버전은 조용히 다시 받지 않습니다.
+                if (release.version == Prefs.skippedUpdateVersion(this@MainActivity)) return@runOnUiThread
+                if (UpdateStatus.phase == UpdateStatus.Phase.DOWNLOADING ||
+                    UpdateStatus.phase == UpdateStatus.Phase.READY
+                ) return@runOnUiThread
+                pendingUpdate = release
+                updateButton.text = "v${release.version} 준비 중…"
+                updateState.text =
+                    "새 버전 v${release.version}을 미리 내려받고 있습니다. 화면을 꺼도 계속됩니다."
+                try {
+                    UpdateService.start(this@MainActivity, release)
+                } catch (e: Exception) {
+                    updateState.text = "새 버전이 있지만 미리 내려받지 못했습니다: ${e.message}"
+                }
+            }
+        }
+    }
+
+    /** 다 받은 APK 로 "지금 업데이트할까요?" 창을 띄웁니다. 같은 버전으로는 한 번만 묻습니다. */
+    private fun offerReadyUpdate(file: File) {
+        val version = UpdateStatus.version.ifBlank { UpdateDownloader.safeName(file.name, "") }
+        if (version.isBlank() || isFinishing || isDestroyed) return
+        // 이미 설치된 버전이면 묻지 않습니다(설치 뒤 예전 파일이 남아 있는 경우).
+        if (!UpdateChecker.isNewer(version, BuildConfig.VERSION_NAME)) return
+        if (readyDialogVersion == version) return
+        if (Prefs.skippedUpdateVersion(this) == version) return
+        readyDialogVersion = version
+        AlertDialog.Builder(this)
+            .setTitle("새 버전 v$version 준비 완료")
+            .setMessage("새 버전(v$version)이 준비됐어요. 지금 바로 업데이트할까요?")
+            .setPositiveButton("업데이트") { _, _ -> installReadyApk(file) }
+            .setNegativeButton("나중에") { _, _ ->
+                Prefs.setSkippedUpdateVersion(this, version)
+                updateState.text = "v$version 업데이트는 다음에 할 수 있습니다."
+                updateButton.text = "설치 화면 열기"
+            }
+            .show()
+    }
+
+    /** 이미 받아 둔 APK 의 설치 화면을 열거나, 설치 권한이 없으면 설정으로 안내합니다. */
+    private fun installReadyApk(file: File) {
+        if (!UpdateChecker.canInstall(this)) {
+            waitingForInstallPermission = true
+            pendingReadyApkPath = file.absolutePath
+            updateState.text =
+                "'출처를 알 수 없는 앱' 설치를 허용해야 합니다. 열리는 설정에서 이 앱을 허용한 뒤 돌아오세요."
+            try {
+                startActivity(UpdateChecker.installPermissionIntent(this))
+            } catch (e: ActivityNotFoundException) {
+                toast("설정 화면을 열지 못했습니다 — 설정 > 앱 > 특수 접근 권한에서 허용해 주세요")
+            }
+            return
+        }
+        autoInstallPath = file.absolutePath
+        launchInstaller(file)
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        ) return
+        try {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFICATIONS)
+        } catch (e: Exception) {
+            // 권한 창을 못 띄워도 내려받기는 계속되고, 완료되면 앱 화면에서 설치 화면을 엽니다.
         }
     }
 
@@ -604,20 +785,38 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
             // not registered
         }
+        UpdateStatus.removeListener(updateStatusListener)
+        UpdateStatus.activityVisible = false
         uiScope.cancel()
         super.onDestroy()
     }
 
+    override fun onPause() {
+        UpdateStatus.activityVisible = false
+        super.onPause()
+    }
+
     override fun onResume() {
         super.onResume()
+        UpdateStatus.activityVisible = true
+        UpdateStatus.restore(this)
+        onUpdateStatusChanged(autoInstall = false)
         refreshPermissionRows()
         refreshEngineUi()
         refreshSharedModel()
         if (waitingForInstallPermission) {
             waitingForInstallPermission = false
-            val release = pendingUpdate
-            if (release != null && UpdateChecker.canInstall(this)) installUpdate(release)
+            val readyPath = pendingReadyApkPath
+            pendingReadyApkPath = null
+            if (readyPath != null) {
+                val file = File(readyPath)
+                if (file.isFile && UpdateChecker.canInstall(this)) installReadyApk(file)
+            } else {
+                val release = pendingUpdate
+                if (release != null && UpdateChecker.canInstall(this)) installUpdate(release)
+            }
         }
+
         if (waitingForOverlayPermission && Settings.canDrawOverlays(this)) {
             waitingForOverlayPermission = false
             beginStart()
@@ -709,5 +908,6 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_START_CAPTURE = "start_capture"
+        private const val REQ_NOTIFICATIONS = 9024
     }
 }

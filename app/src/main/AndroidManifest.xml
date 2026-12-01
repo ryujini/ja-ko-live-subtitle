@@ -3,6 +3,9 @@
 
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- v1.3.4: 화면이 꺼져도 업데이트 내려받기가 끊기지 않게 잠깐 CPU 를 깨워 둡니다. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -53,6 +56,12 @@
             android:name=".SubtitleService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
+
+        <!-- v1.3.4: 앱을 벗어나거나 화면이 꺼져도 멈추지 않는 업데이트 내려받기. -->
+        <service
+            android:name=".UpdateService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <!-- 내려받은 Gemma 모델을 같은 서명 키의 지니 앱에 나눠 줍니다(읽기 전용). -->
         <provider
