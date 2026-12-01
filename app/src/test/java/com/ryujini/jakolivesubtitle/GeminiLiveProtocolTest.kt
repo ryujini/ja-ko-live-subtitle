@@ -180,6 +180,14 @@ class GeminiLiveProtocolTest {
     }
 
     @Test
+    fun `generation complete closes the turn like turnComplete`() {
+        // The streaming transcription model ends a turn with generationComplete, not turnComplete.
+        val events = GeminiLiveProtocol.parse("""{"serverContent":{"generationComplete":true}}""")
+        assertEquals(1, events.size)
+        assertTrue(events[0] is GeminiLiveProtocol.Event.TurnComplete)
+    }
+
+    @Test
     fun `unknown or broken messages are ignored`() {
         assertTrue(GeminiLiveProtocol.parse("not json").isEmpty())
         assertTrue(GeminiLiveProtocol.parse("""{"serverContent":{}}""").isEmpty())

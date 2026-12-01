@@ -17,7 +17,11 @@ import java.util.Base64
  *   client -> {"realtimeInput": {"activityEnd": {}}}
  *   server -> {"setupComplete": {}}
  *   server -> {"serverContent": {"interimInputTranscription": ..., "inputTranscription": ...,
- *                                "modelTurn": {"parts": [{"text": ...}]}, "turnComplete": true}}
+ *                                "modelTurn": {"parts": [{"text": ...}]},
+ *                                "generationComplete": true}}   (transcribe model)
+ *   server -> {"serverContent": {..., "turnComplete": true}}    (conversational model)
+ *
+ * Every one of these server messages arrives as a **binary** WebSocket frame (v1.3.3).
  *
  * Audio is raw 16-bit little-endian mono PCM at 16 kHz, base64 encoded inside the JSON.
  */
@@ -208,7 +212,14 @@ object GeminiLiveProtocol {
             if (text.isNotBlank()) out.add(Event.ModelText(text.toString()))
         }
 
-        if (content.optBoolean("turnComplete", false)) out.add(Event.TurnComplete)
+        // The transcription model closes a turn with `generationComplete`; the conversational
+        // model uses `turnComplete`. Either one means "this answer is finished", so both are
+        // reported as [Event.TurnComplete] and the subtitle is committed once.
+        if (content.optBoolean("turnComplete", false) ||
+            content.optBoolean("generationComplete", false)
+        ) {
+            out.add(Event.TurnComplete)
+        }
 
         return out
     }

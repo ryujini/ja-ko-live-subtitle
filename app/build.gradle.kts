@@ -20,8 +20,8 @@ android {
         applicationId = "com.ryujini.jakolivesubtitle"
         minSdk = 29
         targetSdk = 34
-        versionCode = 6
-        versionName = "1.3.2"
+        versionCode = 7
+        versionName = "1.3.3"
 
         // v1.3.0: Gemini 실시간 자막이 쓰는 Google Gemini 키.
         // 저장소가 공개라 소스에 적지 않고, CI(GitHub Actions)의 secret 을 환경변수로 받아 심습니다.
@@ -89,6 +89,11 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+
+    testOptions {
+        // v1.3.3: GeminiLiveClient uses android.util.Log, and the WebSocket test runs on the JVM.
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 dependencies {
@@ -109,4 +114,7 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     // Real org.json for the unit tests (the android.jar stub throws / returns defaults).
     testImplementation("org.json:json:20240303")
+    // v1.3.3: a real WebSocket server in the test JVM, so the binary-frame handling of
+    // GeminiLiveClient is exercised end to end instead of only its JSON parsing.
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
 }

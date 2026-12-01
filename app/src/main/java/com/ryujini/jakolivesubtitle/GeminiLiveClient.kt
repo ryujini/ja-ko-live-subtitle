@@ -6,6 +6,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
 import java.util.concurrent.TimeUnit
 
 /**
@@ -19,7 +20,9 @@ import java.util.concurrent.TimeUnit
 class GeminiLiveClient(
     private val apiKey: String,
     private val profile: GeminiLiveProtocol.Profile,
-    private val listener: Listener
+    private val listener: Listener,
+    /** Only the unit tests point this somewhere other than the real Live API. */
+    private val endpoint: String = GeminiLiveProtocol.endpoint(apiKey)
 ) {
 
     interface Listener {
@@ -57,7 +60,7 @@ class GeminiLiveClient(
     fun connect() {
         if (socket != null) return
         val request = Request.Builder()
-            .url(GeminiLiveProtocol.endpoint(apiKey))
+            .url(endpoint)
             .header("User-Agent", "JaKoLiveSubtitle/1.3")
             .build()
         socket = http.newWebSocket(request, SocketListener())
@@ -99,8 +102,24 @@ class GeminiLiveClient(
             webSocket.send(GeminiLiveProtocol.setupMessage(profile))
         }
 
+        /** Some servers send control messages as text frames; both paths must be handled. */
         override fun onMessage(webSocket: WebSocket, text: String) {
-            for (event in GeminiLiveProtocol.parse(text)) {
+            dispatch(text)
+        }
+
+        /**
+         * v1.3.3: **the Live API sends every server message as a binary frame**.
+         *
+         * `setupComplete`, `serverContent`, errors — all of them arrive as UTF-8 JSON inside a
+         * WebSocket *binary* message, so the text overload above never fires. Without this
+         * override the session saw no answer at all and died on the setup timeout.
+         */
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+            dispatch(bytes.utf8())
+        }
+
+        private fun dispatch(message: String) {
+            for (event in GeminiLiveProtocol.parse(message)) {
                 if (event is GeminiLiveProtocol.Event.SetupComplete) {
                     isReady = true
                     listener.onReady()
