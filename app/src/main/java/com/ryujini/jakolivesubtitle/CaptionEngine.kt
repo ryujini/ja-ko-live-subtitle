@@ -49,20 +49,19 @@ import kotlin.math.sqrt
  * Captures the phone's own playback audio (AudioPlaybackCapture) and reports up to three
  * Korean subtitle lines.
  *
- * Two families of engines:
- *  - OFFLINE (default, no API key): Android's own [SpeechRecognizer] (or, when it cannot take
- *    the captured audio, the bundled **SenseVoiceSmall int8** recognizer with the Silero VAD)
- *    plus ML Kit translation on the phone. v1.3.2 also reports the Gemma model the user's
- *    four 지니 apps share through their `*.modelshare` providers.
- *  - GEMINI (v1.3.0): a Gemini Live API WebSocket stays open while the drama plays. The
+ * v1.5.0: exactly two engines, both chosen in the settings screen.
+ *  - OFFLINE "1. 기본(내장 SenseVoice)" (default, no API key): the bundled **SenseVoiceSmall
+ *    int8** recognizer with the Silero VAD plus ML Kit translation on the phone. Once the
+ *    model is downloaded nothing leaves the phone, so it also works with the internet
+ *    switch off. If the model cannot be prepared, the phone's own [SpeechRecognizer] is
+ *    tried once as an emergency path (not a setting).
+ *  - GEMINI "2. 제미나이 라이브 API" (v1.3.0): a Gemini Live API WebSocket stays open while
+ *    the drama plays. The
  *    Silero VAD + a ~100 Hz high-pass gate keep music, noise and silence on the phone, and
  *    only spoken turns are streamed as 16 kHz PCM; the finalized transcript is turned into a
  *    Korean line on the phone. A turn is closed ~240 ms after the talking stops, and the
  *    interim transcript is already translated and drawn while the sentence is still being
  *    spoken (v1.3.1), so the subtitle appears while the line is heard, not after it.
- *  - OPENAI (optional, needs a personal API key): an energy based VAD cuts the stream into
- *    speech chunks (2.5-3.5 s of talk, flushed on ~0.5 s of silence or at 4 s), each chunk
- *    goes to the cloud as a small WAV and comes back as one Korean subtitle line.
  */
 class CaptionEngine(private val context: Context) {
 
@@ -77,7 +76,6 @@ class CaptionEngine(private val context: Context) {
     private val main = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var job: Job? = null
-    private var aiWorker: Job? = null
     private var offlineWorker: Job? = null
     private var liveWorker: Job? = null
 
@@ -143,7 +141,6 @@ class CaptionEngine(private val context: Context) {
     private var paused = false
 
     private val lines = ArrayDeque<String>()
-    private val chunkQueue = LinkedBlockingQueue<ByteArray>(2)
     private val segmentQueue = LinkedBlockingQueue<FloatArray>(3)
 
     @Volatile
@@ -247,10 +244,6 @@ class CaptionEngine(private val context: Context) {
             if (!prepareGeminiLive()) return
             startLiveWorker()
             listenLive()
-        } else {
-            postStatus("듣는 중 · ${mode.label} — 일본어 소리를 재생하세요")
-            startAiWorker()
-            listenAi()
         }
     }
 
@@ -275,8 +268,7 @@ class CaptionEngine(private val context: Context) {
             when (mode) {
                 Prefs.Mode.OFFLINE -> "듣는 중 · 온디바이스 — 소리를 재생하세요"
                 Prefs.Mode.GEMINI ->
-                    "듣는 중 · Gemini 실시간 (연결 ${liveConnectMs}ms) — 영어/일본어 소리를 재생하세요"
-                Prefs.Mode.OPENAI -> "듣는 중 · ${mode.label} — 일본어 소리를 재생하세요"
+                    "듣는 중 · 제미나이 실시간 (연결 ${liveConnectMs}ms) — 영어/일본어 소리를 재생하세요"
             }
         )
     }
@@ -287,8 +279,6 @@ class CaptionEngine(private val context: Context) {
         paused = false
         job?.cancel()
         job = null
-        aiWorker?.cancel()
-        aiWorker = null
         offlineWorker?.cancel()
         offlineWorker = null
         liveWorker?.cancel()
@@ -308,7 +298,6 @@ class CaptionEngine(private val context: Context) {
         liveGate?.reset()
         closeLive()
         liveEvents.clear()
-        chunkQueue.clear()
         segmentQueue.clear()
         releaseAudio(stopProjection = !keepProjection)
         synchronized(lines) { lines.clear() }
@@ -378,7 +367,12 @@ class CaptionEngine(private val context: Context) {
                     }
                 )
             } ?: throw IllegalStateException(
-                "일본어 모델을 준비하지 못했습니다 — 인터넷 연결을 확인하고 ▶ 로 다시 시도해 주세요"
+                if (InternetGate.allowed(context)) {
+                    "일본어 모델을 준비하지 못했습니다 — 인터넷 연결을 확인하고 ▶ 로 다시 시도해 주세요"
+                } else {
+                    "일본어 모델이 아직 폰에 없고 외부 인터넷 연결이 꺼져 있습니다 — " +
+                        "설정의 '외부 인터넷 연결 허용'을 켜고 ▶ 로 다시 시도해 주세요"
+                }
             )
             Log.i(TAG, "sense-voice model ready at $dir")
 
@@ -442,7 +436,14 @@ class CaptionEngine(private val context: Context) {
                 Tasks.await(client.downloadModelIfNeeded(DownloadConditions.Builder().build()))
             } catch (e: Exception) {
                 client.close()
-                throw IllegalStateException("번역 모델을 준비하지 못했습니다 (인터넷 연결 확인)")
+                throw IllegalStateException(
+                    if (InternetGate.allowed(context)) {
+                        "번역 모델을 준비하지 못했습니다 (인터넷 연결 확인)"
+                    } else {
+                        "번역 모델이 아직 폰에 없고 외부 인터넷 연결이 꺼져 있습니다 — " +
+                            "설정의 '외부 인터넷 연결 허용'을 켜고 다시 시도해 주세요"
+                    }
+                )
             }
             translator = client
         }
@@ -463,25 +464,27 @@ class CaptionEngine(private val context: Context) {
      * subtitles; the reason is shown in the status line.
      */
     private suspend fun runOffline() {
-        val hubNote = hubStatusNote()
-        if (Prefs.offlineBackend(context) == Prefs.OfflineBackend.SPEECH) {
-            val ran = runSpeechRecognizer(hubNote)
-            if (!active || ran) return
+        try {
+            prepareOffline()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // v1.5.0: 기본 엔진은 내장 SenseVoice 하나입니다. 모델이 아직 없고 인터넷도 꺼져
+            // 있는 등으로 준비하지 못했을 때, 자막을 아예 못 보는 것보다는 폰에 이미 있는
+            // 안드로이드 음성인식으로 한 번 더 시도합니다(설정 항목이 아니라 비상 경로).
             postStatus(
-                "안드로이드 음성인식을 쓸 수 없어 내장 SenseVoice 로 전환합니다" +
-                    (if (speechUnavailableReason.isBlank()) "" else " — $speechUnavailableReason")
+                (e.message ?: "일본어 모델을 준비하지 못했습니다") +
+                    " — 안드로이드 음성인식으로 계속 시도합니다"
             )
+            val ran = runSpeechRecognizer("")
+            if (!active || ran) return
+            throw e
         }
-        prepareOffline()
         if (!active) return
-        postStatus("듣는 중 · 온디바이스 (SenseVoice) — 일본어 소리를 재생하세요$hubNote")
+        postStatus("듣는 중 · 온디바이스 (내장 SenseVoice) — 일본어 소리를 재생하세요")
         startOfflineWorker()
         listenOffline()
     }
-
-    /** One short phrase about the shared Gemma model, appended to the listening status. */
-    private fun hubStatusNote(): String =
-        if (SharedModelStore(context).isReady()) " · Gemma 4 공유 모델 준비됨" else ""
 
     /**
      * Feeds the captured playback audio into Android's SpeechRecognizer.
@@ -862,148 +865,6 @@ class CaptionEngine(private val context: Context) {
         }
     }
 
-    // ------------------------------------------------------------------ AI loop
-
-    private fun startAiWorker() {
-        if (aiWorker != null) return
-        aiWorker = scope.launch {
-            while (isActive) {
-                val chunk: ByteArray?
-                try {
-                    chunk = chunkQueue.poll(250, TimeUnit.MILLISECONDS)
-                } catch (e: InterruptedException) {
-                    break
-                }
-                if (chunk == null) continue
-                if (!active) break
-                if (paused) continue
-                processChunk(chunk)
-            }
-        }
-    }
-
-    private fun listenAi() {
-        val rec = audioRecord ?: return
-        val raw = ShortArray(BLOCK_SAMPLES * sampleFactor)
-        val mono = ShortArray(BLOCK_SAMPLES)
-
-        val chunk = ByteArrayOutputStream()
-        val preRoll = ArrayDeque<ByteArray>()
-        var noiseFloor = 400.0
-        var inSpeech = false
-        var voicedMs = 0
-        var silenceMs = 0
-        var chunkMs = 0
-
-        fun resetChunk() {
-            chunk.reset()
-            inSpeech = false
-            voicedMs = 0
-            silenceMs = 0
-            chunkMs = 0
-        }
-
-        while (active) {
-            val count = readBlock(rec, raw, mono)
-            if (count < 0) break
-            if (count == 0) continue
-            if (paused) {
-                resetChunk()
-                preRoll.clear()
-                continue
-            }
-
-            val blockMs = count * 1000 / SAMPLE_RATE
-            val level = energy(mono, count)
-            val threshold = max(MIN_RMS, noiseFloor * NOISE_FACTOR)
-            val voiced = level > threshold
-            val block = pcmBytes(mono, count)
-
-            if (voiced) {
-                if (!inSpeech) {
-                    inSpeech = true
-                    voicedMs = 0
-                    silenceMs = 0
-                    chunkMs = 0
-                    chunk.reset()
-                    while (preRoll.size > 0) {
-                        val frame = preRoll.removeFirst()
-                        chunk.write(frame)
-                        chunkMs += frame.size * 1000 / (SAMPLE_RATE * 2)
-                    }
-                }
-                chunk.write(block)
-                chunkMs += blockMs
-                voicedMs += blockMs
-                silenceMs = 0
-            } else {
-                noiseFloor = noiseFloor * 0.95 + level * 0.05
-                if (inSpeech) {
-                    chunk.write(block)
-                    chunkMs += blockMs
-                    silenceMs += blockMs
-                } else {
-                    preRoll.addLast(block)
-                    while (preRoll.size > PRE_ROLL_BLOCKS) preRoll.removeFirst()
-                }
-            }
-
-            val silenceFlush = inSpeech && silenceMs >= SILENCE_FLUSH_MS
-            val lengthFlush = inSpeech && chunkMs >= MAX_CHUNK_MS
-            if (silenceFlush || lengthFlush) {
-                if (voicedMs >= MIN_VOICED_MS) enqueue(chunk.toByteArray())
-                resetChunk()
-                preRoll.clear()
-            }
-        }
-    }
-
-    private fun enqueue(pcm: ByteArray) {
-        if (pcm.isEmpty()) return
-        if (!chunkQueue.offer(pcm)) {
-            // Keep the freshest audio: drop the oldest pending chunk.
-            chunkQueue.poll()
-            chunkQueue.offer(pcm)
-        }
-    }
-
-    private fun processChunk(pcm: ByteArray) {
-        val apiKey = Prefs.apiKey(context, mode)
-        if (apiKey.isBlank()) {
-            postStatus("${mode.label} API 키가 없습니다 — 고급 설정에서 키를 넣어 주세요")
-            return
-        }
-        val wav = AiClient.Wav.pcm16ToWav(pcm, SAMPLE_RATE)
-        try {
-            val raw = when (mode) {
-                Prefs.Mode.GEMINI -> AiClient.geminiTranslate(apiKey, wav)
-                Prefs.Mode.OPENAI -> AiClient.openaiTranslate(apiKey, wav)
-                Prefs.Mode.OFFLINE -> ""
-            }
-            val line = AiClient.subtitle(raw)
-            if (line.isNotBlank()) {
-                addLine(line)
-                postLines(currentLines(null))
-            }
-        } catch (e: AiClient.AiException) {
-            Log.w(TAG, "AI request failed (${e.status}) ${e.message}")
-            val auth = e.status == 401 || e.status == 403 ||
-                (e.status == 400 && (e.message?.contains("API key", true) == true ||
-                    e.message?.contains("API_KEY_INVALID", true) == true))
-            if (auth) {
-                postStatus("⚠ API 키가 올바르지 않습니다")
-                stopInternal("API 키를 확인해 주세요")
-            } else if (e.status == 429) {
-                postStatus("⚠ 요청이 너무 많습니다 — 잠시 기다리는 중")
-            } else {
-                postStatus("⚠ ${e.message ?: "AI 오류"}")
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "AI chunk failed", e)
-            postStatus("⚠ ${e.message ?: e.javaClass.simpleName}")
-        }
-    }
-
     // ------------------------------------------------------------------ gemini live
 
     /**
@@ -1015,6 +876,15 @@ class CaptionEngine(private val context: Context) {
      * up in the background, and the status line shows how fast the session came up.
      */
     private suspend fun prepareGeminiLive(): Boolean {
+        // v1.5.0: 인터넷을 꺼 두었으면 WebSocket 을 열지 않습니다.
+        if (!InternetGate.allowed(context)) {
+            postStatus(
+                "외부 인터넷 연결이 꺼져 있어 제미나이 라이브 API를 쓸 수 없습니다 — " +
+                    "엔진을 '1. 기본(내장 SenseVoice)'으로 바꾸면 폰 안에서 계속 들을 수 있습니다"
+            )
+            stopInternal("외부 인터넷 연결이 꺼져 있습니다")
+            return false
+        }
         if (Prefs.apiKey(context, Prefs.Mode.GEMINI).isBlank()) {
             postStatus("Gemini 키가 없습니다 — 고급 설정에 키를 넣거나 내장 키가 있는 APK 를 설치해 주세요")
             return false
@@ -1384,6 +1254,11 @@ class CaptionEngine(private val context: Context) {
         startPartialWorker()
         liveWorker = scope.launch {
             while (isActive) {
+                // v1.5.0: 자막이 켜진 채로 설정에서 인터넷을 끄면 연결을 곧바로 닫습니다.
+                if (!InternetGate.allowed(context)) {
+                    stopInternal("외부 인터넷 연결이 꺼졌습니다")
+                    break
+                }
                 val event: GeminiLiveProtocol.Event? = try {
                     liveEvents.poll(200, TimeUnit.MILLISECONDS)
                 } catch (e: InterruptedException) {
@@ -1686,7 +1561,6 @@ class CaptionEngine(private val context: Context) {
         if (!active) return
         active = false
         paused = false
-        chunkQueue.clear()
         segmentQueue.clear()
         liveEvents.clear()
         livePartialGate.reset()
@@ -1704,8 +1578,6 @@ class CaptionEngine(private val context: Context) {
         releaseAudio()
         job?.cancel()
         job = null
-        aiWorker?.cancel()
-        aiWorker = null
         offlineWorker?.cancel()
         offlineWorker = null
         liveWorker?.cancel()

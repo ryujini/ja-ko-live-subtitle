@@ -80,6 +80,12 @@ object ModelStore {
      * @return the model directory, or null on failure.
      */
     fun ensureModel(context: Context, onProgress: (Int) -> Unit): File? {
+        // v1.5.0: '외부 인터넷 연결 허용'이 꺼져 있으면 내려받지 않습니다. 이미 폰에 다 받아
+        // 둔 모델은 인터넷 없이 그대로 씁니다.
+        if (!InternetGate.mayDownload(InternetGate.allowed(context), isReady(context))) {
+            Log.w(TAG, "internet disabled and model not on the phone")
+            return null
+        }
         val dir = modelDir(context)
         if (!dir.isDirectory && !dir.mkdirs()) {
             Log.e(TAG, "cannot create model dir $dir")

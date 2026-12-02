@@ -3,11 +3,14 @@ package com.ryujini.jakolivesubtitle
 import android.content.Context
 
 /**
- * Small SharedPreferences store: which engine to use, the API key for it and where the
- * floating subtitle panel was last left.
+ * Small SharedPreferences store: which engine to use, the API key for it, whether the app may
+ * use the internet at all, and where the floating subtitle panel was last left.
  *
- * The default engine is the key-free offline one — the user is never asked for an API key
- * unless they open the optional "advanced" settings themselves.
+ * v1.5.0: the engine chooser offers exactly two engines —
+ *  1. [Mode.OFFLINE] 기본(내장 SenseVoice) — free, works without a key and, once the model is on
+ *     the phone, without the internet.
+ *  2. [Mode.GEMINI] 제미나이 라이브 API — the built-in Gemini key is used when the user leaves
+ *     their own key empty.
  *
  * v1.3.0: Gemini mode also works with the key baked into the build (CI secret). A key the
  * user pastes in always wins; when the saved key is blank the built-in one is used, so the
@@ -16,32 +19,17 @@ import android.content.Context
 object Prefs {
 
     enum class Mode(val id: String, val label: String) {
-        OFFLINE("offline", "온디바이스"),
-        GEMINI("gemini", "Google Gemini Live"),
-        OPENAI("openai", "OpenAI");
+        OFFLINE("offline", "기본(내장 SenseVoice)"),
+        GEMINI("gemini", "제미나이 라이브 API");
 
         val isAi: Boolean get() = this != OFFLINE
 
         companion object {
+            /**
+             * Unknown ids (including the retired "openai" of older versions) fall back to the
+             * on-device engine, which is the one choice that always works.
+             */
             fun from(id: String?): Mode = entries.firstOrNull { it.id == id } ?: OFFLINE
-        }
-    }
-
-    /**
-     * v1.3.2: how the free on-device mode recognizes Japanese.
-     *
-     *  - [SPEECH] — Android's own `SpeechRecognizer` (the service the keyboard uses), fed with
-     *    the captured playback audio. Nothing to download, starts in a moment.
-     *  - [SENSE_VOICE] — the bundled SenseVoice recognizer: a 239 MB one-time download, but it
-     *    works fully offline and does not depend on the phone's speech service.
-     */
-    enum class OfflineBackend(val id: String, val label: String) {
-        SPEECH("speech", "안드로이드 음성인식"),
-        SENSE_VOICE("sensevoice", "내장 SenseVoice");
-
-        companion object {
-            fun from(id: String?): OfflineBackend =
-                entries.firstOrNull { it.id == id } ?: SPEECH
         }
     }
 
@@ -65,6 +53,7 @@ object Prefs {
     }
 
     private const val FILE = "jako_settings"
+    private const val KEY_INTERNET_ALLOWED = "internet_allowed"
 
     private fun sp(context: Context) =
         context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
@@ -76,18 +65,26 @@ object Prefs {
         sp(context).edit().putString("mode", mode.id).apply()
     }
 
-    fun offlineBackend(context: Context): OfflineBackend =
-        OfflineBackend.from(sp(context).getString("offline_backend", null))
-
-    fun setOfflineBackend(context: Context, backend: OfflineBackend) {
-        sp(context).edit().putString("offline_backend", backend.id).apply()
-    }
-
     fun subtitleStyle(context: Context): SubtitleStyle =
         SubtitleStyle.from(sp(context).getString("subtitle_style", null))
 
     fun setSubtitleStyle(context: Context, style: SubtitleStyle) {
         sp(context).edit().putString("subtitle_style", style.id).apply()
+    }
+
+    /**
+     * v1.5.0: '외부 인터넷 연결 허용' — 기본 ON.
+     *
+     * OFF 이면 이 앱은 바깥으로 아무것도 보내지 않습니다: 제미나이 라이브 WebSocket, GitHub
+     * 업데이트 확인·APK 내려받기, SenseVoice 모델·ML Kit 번역 모델 내려받기를 모두 멈추고,
+     * 이미 폰에 있는 것(내장 SenseVoice 모델, 받아 둔 번역 모델, 화면 캡처·자막 표시·OCR)만
+     * 씁니다. 켜고 끄는 즉시 적용됩니다.
+     */
+    fun internetAllowed(context: Context): Boolean =
+        sp(context).getBoolean(KEY_INTERNET_ALLOWED, true)
+
+    fun setInternetAllowed(context: Context, allowed: Boolean) {
+        sp(context).edit().putBoolean(KEY_INTERNET_ALLOWED, allowed).apply()
     }
 
     /** Exactly what the user typed/saved. Empty when they never entered a key. */
@@ -98,7 +95,7 @@ object Prefs {
 
     /**
      * The key this app was built with (GitHub Actions secret -> BuildConfig). Only Gemini has
-     * one; OpenAI keys are always the user's own.
+     * one; it is empty when the build had no secret.
      */
     fun builtInApiKey(mode: Mode): String = when (mode) {
         Mode.GEMINI -> BuildConfig.GEMINI_API_KEY.trim()
