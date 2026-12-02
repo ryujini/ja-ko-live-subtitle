@@ -20,8 +20,8 @@ android {
         applicationId = "com.ryujini.jakolivesubtitle"
         minSdk = 29
         targetSdk = 34
-        versionCode = 9
-        versionName = "1.3.5"
+        versionCode = 10
+        versionName = "1.4.0"
 
         // v1.3.0: Gemini 실시간 자막이 쓰는 Google Gemini 키.
         // 저장소가 공개라 소스에 적지 않고, CI(GitHub Actions)의 secret 을 환경변수로 받아 심습니다.
@@ -107,6 +107,10 @@ dependencies {
 
     // On-device Japanese -> Korean translation
     implementation("com.google.mlkit:translate:17.0.3")
+
+    // v1.4.0: 화면 자막 OCR. 번들 모델이라 Play 서비스 다운로드 없이 바로 읽습니다.
+    // 일본어 모델은 라틴 문자도 함께 인식하므로 영어 자막도 이 모델 하나로 읽습니다.
+    implementation("com.google.mlkit:text-recognition-japanese:16.0.1")
 
     // Gemini Live API: a stateful WebSocket that takes 16 kHz PCM and streams text back.
     implementation("com.squareup.okhttp3:okhttp:4.12.0")

@@ -94,7 +94,9 @@ class MainActivity : AppCompatActivity() {
             if (result.resultCode == RESULT_OK && data != null) {
                 toast("플로팅 자막을 시작합니다")
                 SubtitleService.start(this, result.resultCode, data)
-                statusText.text = "자막이 켜졌습니다. 다른 앱을 열어 영어/일본어 소리를 재생해 보세요."
+                statusText.text =
+                    "자막이 켜졌습니다. 다른 앱을 열어 영어/일본어 소리를 재생해 보세요. " +
+                        "화면에 뜨는 자막은 플로팅 창의 OCR 버튼을 누르면 그 자리 그대로 읽어 한글로 바꿉니다."
                 moveTaskToBack(true)
             } else {
                 statusText.text = "화면 캡처 허용이 필요합니다. '자막 시작'을 다시 눌러 주세요."

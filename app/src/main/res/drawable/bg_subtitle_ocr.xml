@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  v1.4.0: OCR 모드의 자막 상자. 한글 번역이 아래 외국어 자막을 확실히 덮도록 불투명하게 씁니다
+  (사용자: "OCR인 경우에는 밑에 있는 자막을 굳이 볼 필요 없잖아").
+-->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="#F80B0B0D" />
+    <corners android:radius="18dp" />
+    <stroke
+        android:width="1dp"
+        android:color="#33FFFFFF" />
+</shape>

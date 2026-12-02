@@ -43,6 +43,21 @@
             android:scaleType="fitCenter"
             android:src="@drawable/ic_pause" />
 
+        <!-- v1.4.0: 화면 자막 OCR — 누르면 이 자막 창 자리 그대로를 읽어 한글로 번역합니다. -->
+        <TextView
+            android:id="@+id/btnOcr"
+            android:layout_width="34dp"
+            android:layout_height="22dp"
+            android:layout_marginStart="3dp"
+            android:background="@drawable/bg_ocr_chip"
+            android:contentDescription="화면 자막 OCR 켜기/끄기"
+            android:gravity="center"
+            android:letterSpacing="0.04"
+            android:text="OCR"
+            android:textColor="#CCFFFFFF"
+            android:textSize="9sp"
+            android:textStyle="bold" />
+
         <ImageButton
             android:id="@+id/btnExit"
             android:layout_width="28dp"

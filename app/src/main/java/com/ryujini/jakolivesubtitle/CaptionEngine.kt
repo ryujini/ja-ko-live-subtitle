@@ -1,6 +1,7 @@
 package com.ryujini.jakolivesubtitle
 
 import android.content.Context
+import android.annotation.SuppressLint
 import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFormat
@@ -151,6 +152,9 @@ class CaptionEngine(private val context: Context) {
     val isActive: Boolean get() = active
     val isPaused: Boolean get() = paused
 
+    /** v1.4.0: the live screen-capture session, shared with the OCR engine. */
+    fun projection(): MediaProjection? = projection
+
     fun linesSnapshot(): List<String> = synchronized(lines) { lines.toList() }
 
     fun start(resultCode: Int, data: Intent) {
@@ -158,11 +162,68 @@ class CaptionEngine(private val context: Context) {
             if (paused) resume()
             return
         }
+        if (!prepareSession()) return
+
+        job = scope.launch {
+            try {
+                // Start the capture session right away: the screen-capture consent is freshest now,
+                // and the model check/download below can run while the session is already live.
+                startCapture(resultCode, data)
+                if (!active) return@launch
+                runPipeline()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                fail(e)
+            }
+        }
+    }
+
+    /**
+     * v1.4.0: resumes listening on the session OCR was using.
+     *
+     * Android 14 allows one `createVirtualDisplay` (and one `getMediaProjection`) per consent, so
+     * the consent cannot be asked again while the session lives: the existing projection and a
+     * fresh [AudioRecord] on it are enough. Returns false when there is no live session.
+     */
+    fun startWithExistingCapture(): Boolean {
+        if (active) return true
+        val mp = projection ?: return false
+        if (!prepareSession()) return false
+        val rec = openRecord(mp)
+        if (rec == null) {
+            active = false
+            postStopped("오디오 캡처를 열지 못했습니다")
+            return false
+        }
+        audioRecord = rec
+        try {
+            rec.startRecording()
+        } catch (e: Exception) {
+            Log.w(TAG, "record start", e)
+            releaseAudio(stopProjection = false)
+            active = false
+            postStopped("오디오 캡처를 시작하지 못했습니다")
+            return false
+        }
+        job = scope.launch {
+            try {
+                runPipeline()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                fail(e)
+            }
+        }
+        return true
+    }
+
+    private fun prepareSession(): Boolean {
         mode = Prefs.mode(context)
         if (mode.isAi && !Prefs.hasKey(context, mode)) {
             postStatus("${mode.label} API 키가 없습니다 — 고급 설정에서 키를 넣어 주세요")
             postStopped("API 키가 필요합니다")
-            return
+            return false
         }
 
         active = true
@@ -175,34 +236,30 @@ class CaptionEngine(private val context: Context) {
         speechUnavailableReason = ""
         liveConnectMs = 0L
         postLines(emptyList())
+        return true
+    }
 
-        job = scope.launch {
-            try {
-                // Start the capture session right away: the screen-capture consent is freshest now,
-                // and the model check/download below can run while the session is already live.
-                startCapture(resultCode, data)
-                if (!active) return@launch
-                if (mode == Prefs.Mode.OFFLINE) {
-                    runOffline()
-                } else if (mode == Prefs.Mode.GEMINI) {
-                    if (!prepareGeminiLive()) return@launch
-                    startLiveWorker()
-                    listenLive()
-                } else {
-                    postStatus("듣는 중 · ${mode.label} — 일본어 소리를 재생하세요")
-                    startAiWorker()
-                    listenAi()
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                Log.e(TAG, "caption engine failed", e)
-                releaseAudio()
-                active = false
-                postStatus("오류: ${e.message ?: e.javaClass.simpleName}")
-                postStopped("중지됨")
-            }
+    private suspend fun runPipeline() {
+        if (!active) return
+        if (mode == Prefs.Mode.OFFLINE) {
+            runOffline()
+        } else if (mode == Prefs.Mode.GEMINI) {
+            if (!prepareGeminiLive()) return
+            startLiveWorker()
+            listenLive()
+        } else {
+            postStatus("듣는 중 · ${mode.label} — 일본어 소리를 재생하세요")
+            startAiWorker()
+            listenAi()
         }
+    }
+
+    private fun fail(error: Throwable) {
+        Log.e(TAG, "caption engine failed", error)
+        releaseAudio()
+        active = false
+        postStatus("오류: ${error.message ?: error.javaClass.simpleName}")
+        postStopped("중지됨")
     }
 
     fun pause() {
@@ -225,7 +282,7 @@ class CaptionEngine(private val context: Context) {
     }
 
     /** User asked to stop: no onStopped callback. */
-    fun stop() {
+    fun stop(keepProjection: Boolean = false) {
         active = false
         paused = false
         job?.cancel()
@@ -253,9 +310,17 @@ class CaptionEngine(private val context: Context) {
         liveEvents.clear()
         chunkQueue.clear()
         segmentQueue.clear()
-        releaseAudio()
+        releaseAudio(stopProjection = !keepProjection)
         synchronized(lines) { lines.clear() }
         postLines(emptyList())
+    }
+
+    /**
+     * v1.4.0: the screen is about to be read instead of heard. Stops the audio pipeline but keeps
+     * the MediaProjection alive — that session is what the OCR mirrors the screen with.
+     */
+    fun stopForOcr() {
+        stop(keepProjection = true)
     }
 
     /** Called once the service goes away. */
@@ -507,7 +572,16 @@ class CaptionEngine(private val context: Context) {
         val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val mp = manager.getMediaProjection(resultCode, data)
             ?: throw IllegalStateException("화면 캡처 권한을 가져오지 못했습니다")
+        // A fresh consent replaces any session the OCR was mirroring.
+        val previous = projection
         projection = mp
+        if (previous != null && previous !== mp) {
+            try {
+                previous.stop()
+            } catch (e: Exception) {
+                Log.w(TAG, "previous projection stop", e)
+            }
+        }
         mp.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
                 Log.w(TAG, "media projection stopped by system")
@@ -531,6 +605,12 @@ class CaptionEngine(private val context: Context) {
         return null
     }
 
+    /**
+     * Opens the playback-capture recorder. RECORD_AUDIO is checked by MainActivity before the
+     * service starts (and the whole builder is wrapped below), so lint's static path check is
+     * silenced here rather than asking again at runtime.
+     */
+    @SuppressLint("MissingPermission")
     private fun buildRecord(mp: MediaProjection, rate: Int): AudioRecord? = try {
         val config = AudioPlaybackCaptureConfiguration.Builder(mp)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
@@ -1633,7 +1713,7 @@ class CaptionEngine(private val context: Context) {
         postStopped(reason)
     }
 
-    private fun releaseAudio() {
+    private fun releaseAudio(stopProjection: Boolean = true) {
         try {
             audioRecord?.stop()
         } catch (e: Exception) {
@@ -1645,6 +1725,7 @@ class CaptionEngine(private val context: Context) {
             Log.w(TAG, "record release", e)
         }
         audioRecord = null
+        if (!stopProjection) return
         val mp = projection
         projection = null
         try {
