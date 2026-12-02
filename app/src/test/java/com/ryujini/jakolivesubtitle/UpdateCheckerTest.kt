@@ -54,6 +54,18 @@ class UpdateCheckerTest {
     }
 
     @Test
+    fun `does not touch the network when the internet switch is off`() {
+        // v1.5.0: '외부 인터넷 연결 허용'이 꺼져 있으면 GitHub 에 묻지도 않습니다.
+        val blocked = UpdateChecker.check("1.4.0", internetAllowed = false)
+        assertTrue(blocked is UpdateChecker.Result.Blocked)
+        assertEquals(
+            UpdateChecker.BLOCKED_MESSAGE,
+            (blocked as UpdateChecker.Result.Blocked).message
+        )
+        assertTrue(blocked.message.contains("외부 인터넷 연결 허용"))
+    }
+
+    @Test
     fun `ignores releases without an apk and broken json`() {
         assertNull(
             UpdateChecker.parseRelease(
