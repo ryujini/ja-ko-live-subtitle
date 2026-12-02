@@ -71,7 +71,7 @@
                 android:layout_height="wrap_content"
                 android:paddingTop="8dp"
                 android:paddingBottom="8dp"
-                android:text="온디바이스 (오프라인/무료)"
+                android:text="1. 기본 (내장 SenseVoice · 무료)"
                 android:textColor="@color/ink"
                 android:textSize="15sp" />
 
@@ -81,60 +81,11 @@
                 android:layout_height="wrap_content"
                 android:paddingTop="8dp"
                 android:paddingBottom="8dp"
-                android:text="Google Gemini Live (고품질 · 내장 키)"
-                android:textColor="@color/ink"
-                android:textSize="15sp" />
-
-            <RadioButton
-                android:id="@+id/radioOpenai"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:paddingTop="8dp"
-                android:paddingBottom="8dp"
-                android:text="OpenAI (Whisper + GPT · 내 API 키)"
+                android:text="2. 제미나이 라이브 API (고품질 · 내장 키)"
                 android:textColor="@color/ink"
                 android:textSize="15sp" />
 
         </RadioGroup>
-
-        <!-- 온디바이스 모드의 인식 방식 -->
-        <RadioGroup
-            android:id="@+id/offlineBackendGroup"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:orientation="vertical">
-
-            <RadioButton
-                android:id="@+id/radioSpeech"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:paddingTop="6dp"
-                android:paddingBottom="6dp"
-                android:text="안드로이드 음성인식 (가볍게 바로 시작 · 기본)"
-                android:textColor="@color/ink"
-                android:textSize="14sp" />
-
-            <RadioButton
-                android:id="@+id/radioSenseVoice"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:paddingTop="6dp"
-                android:paddingBottom="6dp"
-                android:text="내장 SenseVoice (모델 약 239MB · 완전 오프라인)"
-                android:textColor="@color/ink"
-                android:textSize="14sp" />
-
-        </RadioGroup>
-
-        <TextView
-            android:id="@+id/offlineNote"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:lineSpacingExtra="3dp"
-            android:textColor="@color/muted"
-            android:textSize="12sp" />
 
         <!-- v1.3.5: 자막 표시 방식 (완성 문장 / 실시간 스트리밍) -->
         <TextView
@@ -184,6 +135,36 @@
             android:textColor="@color/muted"
             android:textSize="12sp" />
 
+        <!-- v1.5.0: 외부 인터넷 연결 허용 (기본 ON) -->
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="22dp"
+            android:text="인터넷"
+            android:textColor="@color/ink"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <Switch
+            android:id="@+id/internetSwitch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:paddingTop="8dp"
+            android:paddingBottom="8dp"
+            android:checked="true"
+            android:text="외부 인터넷 연결 허용"
+            android:textColor="@color/ink"
+            android:textSize="15sp" />
+
+        <TextView
+            android:id="@+id/internetNote"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:lineSpacingExtra="3dp"
+            android:textColor="@color/muted"
+            android:textSize="12sp" />
+
         <!-- 준비 사항 -->
         <TextView
             android:layout_width="match_parent"
@@ -214,46 +195,6 @@
             android:text="마이크"
             android:textColor="@color/warn"
             android:textSize="15sp" />
-
-        <TextView
-            android:id="@+id/hubRow"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:background="?attr/selectableItemBackground"
-            android:lineSpacingExtra="3dp"
-            android:padding="12dp"
-            android:text="공유 모델(Gemma 4) 확인 중…"
-            android:textColor="@color/muted"
-            android:textSize="14sp" />
-
-        <LinearLayout
-            android:id="@+id/modelButtons"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="horizontal">
-
-            <Button
-                android:id="@+id/modelDownloadButton"
-                style="?attr/borderlessButtonStyle"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="모델 내려받기"
-                android:textColor="@color/accent"
-                android:textSize="13sp" />
-
-            <Button
-                android:id="@+id/modelImportButton"
-                style="?attr/borderlessButtonStyle"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="기기에서 파일 가져오기"
-                android:textColor="@color/accent"
-                android:textSize="13sp" />
-
-        </LinearLayout>
 
         <Button
             android:id="@+id/startButton"
@@ -299,7 +240,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:lineSpacingExtra="3dp"
-                android:text="Gemini는 키 칸을 비워 두면 앱에 내장된 키로 바로 연결하고, 값을 넣으면 그 키를 씁니다. OpenAI는 본인 API 키가 필요합니다. 온디바이스 엔진은 키 없이 폰 안에서 동작합니다."
+                android:text="제미나이는 키 칸을 비워 두면 앱에 내장된 키로 바로 연결하고, 값을 넣으면 그 키를 씁니다. 기본(내장 SenseVoice)은 키 없이 폰 안에서 동작합니다."
                 android:textColor="@color/muted"
                 android:textSize="12sp" />
 
