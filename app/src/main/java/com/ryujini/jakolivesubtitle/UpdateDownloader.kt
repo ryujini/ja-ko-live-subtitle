@@ -59,6 +59,10 @@ object UpdateDownloader {
         isCancelled: () -> Boolean = { false },
         onProgress: (Int) -> Unit = {}
     ): Result {
+        // v1.5.0: 인터넷을 꺼 두었으면 서버에 접속하지 않습니다(이미 받아 둔 파일은 위에서 끝남).
+        if (!Prefs.internetAllowed(context)) {
+            return Result.Failed("외부 인터넷 연결이 꺼져 있어 내려받지 않았습니다")
+        }
         val name = safeName(release.assetName, "update.apk")
         val dir = folder(context)
         val target = File(dir, name)

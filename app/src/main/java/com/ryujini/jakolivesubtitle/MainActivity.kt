@@ -18,6 +18,7 @@ import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.RadioGroup
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -36,17 +37,16 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var overlayRow: TextView
     private lateinit var micRow: TextView
-    private lateinit var hubRow: TextView
     private lateinit var statusText: TextView
     private lateinit var modelInfo: TextView
     private lateinit var engineSummary: TextView
     private lateinit var advancedToggle: TextView
     private lateinit var advancedSection: View
     private lateinit var engineGroup: RadioGroup
-    private lateinit var offlineGroup: RadioGroup
-    private lateinit var offlineNote: TextView
     private lateinit var subtitleStyleGroup: RadioGroup
     private lateinit var subtitleStyleNote: TextView
+    private lateinit var internetSwitch: Switch
+    private lateinit var internetNote: TextView
     private lateinit var keyRow: View
     private lateinit var apiKeyInput: EditText
     private lateinit var toggleKeyButton: Button
@@ -55,20 +55,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var versionText: TextView
     private lateinit var updateState: TextView
     private lateinit var updateButton: Button
-    private lateinit var modelDownloadButton: Button
-    private lateinit var modelImportButton: Button
-
-    private val modelStore by lazy { SharedModelStore(this) }
-    private var sharedModelBusy = false
-
-    private val modelPicker =
-        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) importSharedModel(uri)
-        }
 
     private var currentMode: Prefs.Mode = Prefs.Mode.OFFLINE
-    private var currentBackend: Prefs.OfflineBackend = Prefs.OfflineBackend.SPEECH
     private var currentStyle: Prefs.SubtitleStyle = Prefs.SubtitleStyle.COMPLETE
+    private var internetAllowed = true
     private var keyVisible = false
     private var advancedOpen = false
     private var waitingForOverlayPermission = false
@@ -131,17 +121,16 @@ class MainActivity : AppCompatActivity() {
 
         overlayRow = findViewById(R.id.overlayRow)
         micRow = findViewById(R.id.micRow)
-        hubRow = findViewById(R.id.hubRow)
         statusText = findViewById(R.id.statusText)
         modelInfo = findViewById(R.id.modelInfo)
         engineSummary = findViewById(R.id.engineSummary)
         advancedToggle = findViewById(R.id.advancedToggle)
         advancedSection = findViewById(R.id.advancedSection)
         engineGroup = findViewById(R.id.engineGroup)
-        offlineGroup = findViewById(R.id.offlineBackendGroup)
-        offlineNote = findViewById(R.id.offlineNote)
         subtitleStyleGroup = findViewById(R.id.subtitleStyleGroup)
         subtitleStyleNote = findViewById(R.id.subtitleStyleNote)
+        internetSwitch = findViewById(R.id.internetSwitch)
+        internetNote = findViewById(R.id.internetNote)
         keyRow = findViewById(R.id.keyRow)
         apiKeyInput = findViewById(R.id.apiKeyInput)
         toggleKeyButton = findViewById(R.id.toggleKey)
@@ -150,16 +139,11 @@ class MainActivity : AppCompatActivity() {
         versionText = findViewById(R.id.versionText)
         updateState = findViewById(R.id.updateState)
         updateButton = findViewById(R.id.updateButton)
-        modelDownloadButton = findViewById(R.id.modelDownloadButton)
-        modelImportButton = findViewById(R.id.modelImportButton)
 
         findViewById<Button>(R.id.startButton).setOnClickListener { beginStart() }
         overlayRow.setOnClickListener { openOverlaySettings() }
         engineSummary.setOnClickListener { setAdvancedOpen(!advancedOpen) }
         advancedToggle.setOnClickListener { setAdvancedOpen(!advancedOpen) }
-        hubRow.setOnClickListener { onSharedModelRowClick() }
-        modelDownloadButton.setOnClickListener { confirmSharedModelDownload() }
-        modelImportButton.setOnClickListener { pickSharedModelFile() }
         updateButton.setOnClickListener {
             val ready = UpdateStatus.apkPath?.let { File(it) }
             if (UpdateStatus.phase == UpdateStatus.Phase.READY && ready != null && ready.isFile) {
@@ -179,6 +163,7 @@ class MainActivity : AppCompatActivity() {
         updateState.post { autoCheckForUpdate() }
 
         Prefs.migrateToKeyFreeDefault(this)
+        setUpInternetSettings()
         setUpEngineSettings()
 
         if (intent?.getBooleanExtra(EXTRA_START_CAPTURE, false) == true) {
@@ -198,10 +183,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun setUpEngineSettings() {
         currentMode = Prefs.mode(this)
-        currentBackend = Prefs.offlineBackend(this)
         currentStyle = Prefs.subtitleStyle(this)
         engineGroup.check(radioIdFor(currentMode))
-        offlineGroup.check(backendRadioId(currentBackend))
         subtitleStyleGroup.check(styleRadioId(currentStyle))
         // Only the optional key field stays folded.
         setAdvancedOpen(false, fromUser = false)
@@ -223,7 +206,6 @@ class MainActivity : AppCompatActivity() {
         engineGroup.setOnCheckedChangeListener { _, checkedId ->
             val selected = when (checkedId) {
                 R.id.radioGemini -> Prefs.Mode.GEMINI
-                R.id.radioOpenai -> Prefs.Mode.OPENAI
                 else -> Prefs.Mode.OFFLINE
             }
             if (selected == currentMode) return@setOnCheckedChangeListener
@@ -234,21 +216,6 @@ class MainActivity : AppCompatActivity() {
             refreshEngineUi()
             if (SubtitleService.isRunning) {
                 toast("바뀐 엔진은 자막을 다시 시작하면 적용됩니다")
-            }
-        }
-
-        offlineGroup.setOnCheckedChangeListener { _, checkedId ->
-            val backend = when (checkedId) {
-                R.id.radioSenseVoice -> Prefs.OfflineBackend.SENSE_VOICE
-                else -> Prefs.OfflineBackend.SPEECH
-            }
-            if (backend == currentBackend) return@setOnCheckedChangeListener
-            currentBackend = backend
-            Prefs.setOfflineBackend(this, backend)
-            refreshEngineUi()
-            if (backend == Prefs.OfflineBackend.SPEECH) adoptSharedModelIfAvailable()
-            if (SubtitleService.isRunning && currentMode == Prefs.Mode.OFFLINE) {
-                toast("바뀐 인식 방식은 자막을 다시 시작하면 적용됩니다")
             }
         }
 
@@ -288,13 +255,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun radioIdFor(mode: Prefs.Mode): Int = when (mode) {
         Prefs.Mode.GEMINI -> R.id.radioGemini
-        Prefs.Mode.OPENAI -> R.id.radioOpenai
         Prefs.Mode.OFFLINE -> R.id.radioOffline
-    }
-
-    private fun backendRadioId(backend: Prefs.OfflineBackend): Int = when (backend) {
-        Prefs.OfflineBackend.SPEECH -> R.id.radioSpeech
-        Prefs.OfflineBackend.SENSE_VOICE -> R.id.radioSenseVoice
     }
 
     private fun styleRadioId(style: Prefs.SubtitleStyle): Int = when (style) {
@@ -308,6 +269,65 @@ class MainActivity : AppCompatActivity() {
                 "말이 끝난 문장만 번역해서 한 줄씩 또박또박 띄웁니다. 화면의 글자가 중간에 바뀌지 않습니다(문장이 끝난 뒤라 조금 늦게 나옵니다)."
             Prefs.SubtitleStyle.STREAM ->
                 "말하는 동안에도 번역된 자막이 조금씩 먼저 뜹니다. 문장이 아직 완성되기 전이라 글자가 바뀔 수 있습니다."
+        }
+    }
+
+    // ------------------------------------------------------------- internet switch
+
+    /**
+     * v1.5.0: '외부 인터넷 연결 허용' — 기본 ON.
+     *
+     * 앱이 바깥으로 연결을 여는 곳(제미나이 라이브, GitHub 업데이트 확인·APK 내려받기,
+     * SenseVoice 모델, ML Kit 번역 모델)은 모두 이 값을 먼저 확인합니다. 끄면 진행 중인
+     * 업데이트 내려받기를 바로 멈추고, 켜면 다시 자동 확인을 시작합니다.
+     */
+    private fun setUpInternetSettings() {
+        internetAllowed = Prefs.internetAllowed(this)
+        internetSwitch.isChecked = internetAllowed
+        internetSwitch.setOnCheckedChangeListener { _, checked ->
+            if (checked == Prefs.internetAllowed(this)) return@setOnCheckedChangeListener
+            Prefs.setInternetAllowed(this, checked)
+            internetAllowed = checked
+            if (!checked) {
+                if (UpdateStatus.phase == UpdateStatus.Phase.DOWNLOADING) {
+                    UpdateService.cancel(this)
+                    updateState.text =
+                        "외부 인터넷 연결을 껐습니다 — 진행 중이던 업데이트 내려받기를 멈췄습니다."
+                }
+                statusText.text = if (currentMode == Prefs.Mode.GEMINI) {
+                    "외부 인터넷 연결이 꺼졌습니다 — 제미나이 라이브 API는 인터넷이 필요합니다. " +
+                        "엔진을 '1. 기본(내장 SenseVoice)'으로 바꾸면 폰 안에서 계속 들을 수 있습니다."
+                } else {
+                    "외부 인터넷 연결을 껐습니다 — 앱이 바깥으로 연결하지 않고, 폰 안에 이미 있는 " +
+                        "SenseVoice 모델과 번역 모델로만 자막을 만듭니다."
+                }
+                if (SubtitleService.isRunning && currentMode == Prefs.Mode.GEMINI) {
+                    toast("제미나이 연결을 멈춥니다 — 엔진을 바꿔 다시 시작해 주세요")
+                } else {
+                    toast("외부 인터넷 연결을 껐습니다")
+                }
+            } else {
+                statusText.text =
+                    "외부 인터넷 연결을 켰습니다 — 제미나이 라이브 API, 자동 업데이트, 모델 내려받기를 쓸 수 있습니다."
+                toast("외부 인터넷 연결을 켰습니다")
+                // 꺼져 있던 동안 건너뛴 자동 확인을 지금 한 번 합니다.
+                autoCheckedUpdate = false
+                updateState.post { autoCheckForUpdate() }
+            }
+            refreshInternetUi()
+            refreshEngineUi()
+        }
+        refreshInternetUi()
+    }
+
+    private fun refreshInternetUi() {
+        internetAllowed = Prefs.internetAllowed(this)
+        if (internetSwitch.isChecked != internetAllowed) internetSwitch.isChecked = internetAllowed
+        internetNote.text = if (internetAllowed) {
+            "켜짐 — 제미나이 라이브 API, 자동 업데이트 확인·내려받기, 일본어 모델과 번역 모델 내려받기를 쓸 수 있습니다."
+        } else {
+            "꺼짐 — 앱이 바깥으로 연결하지 않습니다. 제미나이·업데이트·모델 내려받기를 멈추고, " +
+                "폰에 이미 있는 기본(내장 SenseVoice) 모델과 받아 둔 번역 모델로 자막을 만듭니다."
         }
     }
 
@@ -328,17 +348,11 @@ class MainActivity : AppCompatActivity() {
         keyHint.visibility = if (ai) View.VISIBLE else View.GONE
         keyState.visibility = if (ai) View.VISIBLE else View.GONE
 
-        // The recognition backend only means something for the on-device engine.
-        val offline = currentMode == Prefs.Mode.OFFLINE
-        offlineGroup.visibility = if (offline) View.VISIBLE else View.GONE
-        offlineNote.visibility = if (offline) View.VISIBLE else View.GONE
-
         engineSummary.text = when (currentMode) {
             Prefs.Mode.OFFLINE ->
-                "지금 엔진: 온디바이스 · 무료 (API 키 없음)"
+                "지금 엔진: 1. 기본(내장 SenseVoice) · 무료 (API 키 없음)"
             Prefs.Mode.GEMINI ->
-                "지금 엔진: Google Gemini Live · 고품질 (키를 비우면 내장 키)"
-            Prefs.Mode.OPENAI -> "지금 엔진: OpenAI (내 API 키 사용)"
+                "지금 엔진: 2. 제미나이 라이브 API · 고품질 (키를 비우면 내장 키)"
         }
 
         keyHint.text = when (currentMode) {
@@ -347,32 +361,19 @@ class MainActivity : AppCompatActivity() {
             } else {
                 "Gemini 키는 Google AI Studio(aistudio.google.com)에서 무료로 받을 수 있습니다. 여기를 누르면 열립니다. 키는 이 폰에만 저장됩니다."
             }
-            Prefs.Mode.OPENAI ->
-                "OpenAI 키는 platform.openai.com에서 발급합니다(유료). Whisper로 받아쓴 뒤 GPT가 자막으로 다듬습니다. 키는 이 폰에만 저장됩니다."
             Prefs.Mode.OFFLINE -> ""
-        }
-
-        offlineNote.text = when (currentBackend) {
-            Prefs.OfflineBackend.SPEECH ->
-                "안드로이드 음성인식은 폰에 이미 있는 무료 인식 기능을 써서 바로 시작합니다. 이 폰이 재생 소리를 받지 못하면 내장 SenseVoice로 자동 전환됩니다."
-            Prefs.OfflineBackend.SENSE_VOICE ->
-                "내장 SenseVoice는 첫 시작 때 일본어 모델(약 239MB)을 한 번 내려받고, 그 뒤에는 인터넷 없이 동작합니다."
         }
 
         modelInfo.text = when (currentMode) {
             Prefs.Mode.GEMINI ->
-                "Gemini 실시간 모드: WebSocket을 먼저 연결하고, 번역 모델은 뒤에서 준비합니다. 소리는 폰에서 말소리 구간만 골라 보내고, 받아쓴 문장을 폰 안의 ML Kit 모델로 한국어 자막으로 만듭니다."
-            Prefs.Mode.OPENAI ->
-                "AI 모드: 일본어 인식 모델을 받지 않습니다. 소리를 2~4초 단위로 잘라 AI에 보내 번역하므로 인터넷과 API 키가 필요합니다."
+                "제미나이 라이브: WebSocket을 먼저 연결하고, 번역 모델은 뒤에서 준비합니다. 소리는 폰에서 말소리 구간만 골라 보내고, 받아쓴 문장을 폰 안의 ML Kit 모델로 한국어 자막으로 만듭니다."
             Prefs.Mode.OFFLINE ->
-                if (currentBackend == Prefs.OfflineBackend.SENSE_VOICE) {
-                    if (ModelStore.isReady(this)) {
-                        "고성능 일본어 모델(SenseVoice) 준비됨 — 이제 인터넷 없이 폰 안에서 인식·번역합니다."
-                    } else {
-                        "첫 시작 때 고성능 일본어 인식 모델(${ModelStore.downloadSummary()})을 한 번만 내려받습니다."
-                    }
+                if (ModelStore.isReady(this)) {
+                    "내장 SenseVoice: 일본어 모델이 준비되어 있어 인터넷 없이 폰 안에서 인식·번역합니다."
+                } else if (internetAllowed) {
+                    "내장 SenseVoice: 첫 시작 때 일본어 모델(${ModelStore.downloadSummary()})을 한 번만 내려받고, 그 뒤에는 인터넷 없이 동작합니다."
                 } else {
-                    "Android 음성인식 + ML Kit 번역 — 키도, 모델 다운로드도 없이 시작합니다. 일본어 음성 인식 모델이 없는 폰이면 내장 엔진으로 자동 전환합니다."
+                    "내장 SenseVoice: 일본어 모델(${ModelStore.downloadSummary()})이 아직 폰에 없습니다. '외부 인터넷 연결 허용'을 켜고 자막을 시작하면 한 번만 내려받습니다."
                 }
         }
         refreshKeyState()
@@ -396,183 +397,23 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    // ------------------------------------------------------------- shared Gemma model
-
-    /**
-     * v1.3.2: the four 지니 apps share one on-device Gemma model through signature-protected
-     * `*.modelshare` providers. This row says where the model is: here, in another 지니 app,
-     * or nowhere yet.
-     */
-    private fun refreshSharedModel() {
-        val local = modelStore.status()
-        if (local.ready) {
-            hubRow.text = local.summary() + "\n(다른 지니 앱이 이 모델을 함께 쓸 수 있습니다)"
-            hubRow.setTextColor(ContextCompat.getColor(this, R.color.ok))
-            return
-        }
-        hubRow.text = "다른 지니 앱에서 공유 모델을 찾는 중…"
-        hubRow.setTextColor(ContextCompat.getColor(this, R.color.muted))
-        uiScope.launch {
-            val shared = ModelShare.findShared(applicationContext)
-            runOnUiThread {
-                if (shared != null) {
-                    hubRow.text = "다른 지니 앱(${shared.peer.label})에 Gemma 4 모델이 있습니다 · " +
-                        shared.status.sizeLabel + "\n(눌러서 이 앱으로 복사합니다)"
-                    hubRow.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.ink))
-                } else {
-                    hubRow.text = "공유 모델 없음 — 다른 지니 앱에도 아직 없습니다. " +
-                        "아래에서 한 번만 내려받으면 네 앱이 함께 씁니다."
-                    hubRow.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.muted))
-                }
-            }
-        }
-    }
-
-    private fun onSharedModelRowClick() {
-        if (modelStore.isReady()) {
-            toast("모델이 준비되어 있습니다 — 같은 서명 키의 지니 앱과 공유 중")
-            refreshSharedModel()
-            return
-        }
-        if (sharedModelBusy) return
-        hubRow.text = "다른 지니 앱에서 공유 모델을 찾는 중…"
-        uiScope.launch {
-            val shared = ModelShare.findShared(applicationContext)
-            runOnUiThread {
-                if (shared == null) {
-                    toast("다른 지니 앱에도 모델이 없습니다 — '모델 내려받기'를 한 번만 눌러 주세요")
-                    refreshSharedModel()
-                } else {
-                    copySharedModel(shared)
-                }
-            }
-        }
-    }
-
-    /** Selecting the on-device engine quietly takes a copy from another 지니 app if it has one. */
-    private fun adoptSharedModelIfAvailable() {
-        if (modelStore.isReady() || sharedModelBusy) return
-        uiScope.launch {
-            val shared = ModelShare.findShared(applicationContext) ?: return@launch
-            runOnUiThread { copySharedModel(shared) }
-        }
-    }
-
-    private fun copySharedModel(shared: ModelShare.Shared) {
-        if (sharedModelBusy) return
-        sharedModelBusy = true
-        setModelButtonsEnabled(false)
-        hubRow.text = "${shared.peer.label}에서 모델 복사 중… 0%"
-        uiScope.launch {
-            val copied = ModelShare.copyFrom(applicationContext, shared, modelStore) { done, total ->
-                val percent = if (total > 0) ((done * 100) / total).toInt() else 0
-                runOnUiThread { hubRow.text = "${shared.peer.label}에서 모델 복사 중… $percent%" }
-            }
-            runOnUiThread {
-                sharedModelBusy = false
-                setModelButtonsEnabled(true)
-                toast(if (copied != null) "모델을 공유받았습니다" else "모델 복사에 실패했습니다")
-                refreshSharedModel()
-            }
-        }
-    }
-
-    private fun confirmSharedModelDownload() {
-        if (sharedModelBusy) return
-        if (modelStore.isReady()) {
-            toast("이미 모델이 준비되어 있습니다")
-            return
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Gemma 4 모델 내려받기")
-            .setMessage(
-                "${JiniModel.downloadSummary()} 모델을 한 번만 내려받고, 같은 서명 키의 지니 앱" +
-                    "(지니브라우저·지니장기·지니포토)도 이 모델을 함께 씁니다. Wi-Fi 연결을 권장합니다."
-            )
-            .setPositiveButton("내려받기") { _, _ -> downloadSharedModel() }
-            .setNegativeButton("취소", null)
-            .show()
-    }
-
-    private fun downloadSharedModel() {
-        if (sharedModelBusy) return
-        sharedModelBusy = true
-        setModelButtonsEnabled(false)
-        hubRow.text = "모델 내려받는 중… 0%"
-        uiScope.launch {
-            try {
-                modelStore.download(JiniModel.DEFAULT_URL) { done, total ->
-                    val percent = if (total > 0) ((done * 100) / total).toInt() else 0
-                    val text = "모델 내려받는 중… $percent% (${done / 1048576}MB)"
-                    runOnUiThread { hubRow.text = text }
-                }
-                runOnUiThread {
-                    toast("모델 준비 완료 — 다른 지니 앱과 공유됩니다")
-                    refreshSharedModel()
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    hubRow.text = "⚠ 모델 내려받기 실패: ${e.message}"
-                    toast("모델 내려받기에 실패했습니다")
-                }
-            } finally {
-                sharedModelBusy = false
-                runOnUiThread { setModelButtonsEnabled(true) }
-            }
-        }
-    }
-
-    private fun pickSharedModelFile() {
-        if (sharedModelBusy) return
-        try {
-            modelPicker.launch(arrayOf("*/*"))
-        } catch (e: Exception) {
-            toast("파일 선택기를 열지 못했습니다")
-        }
-    }
-
-    private fun importSharedModel(uri: Uri) {
-        if (sharedModelBusy) return
-        sharedModelBusy = true
-        setModelButtonsEnabled(false)
-        hubRow.text = "파일에서 모델 가져오는 중… 0%"
-        uiScope.launch {
-            try {
-                modelStore.importFromUri(uri) { done, total ->
-                    val percent = if (total > 0) ((done * 100) / total).toInt() else 0
-                    runOnUiThread { hubRow.text = "파일에서 모델 가져오는 중… $percent%" }
-                }
-                runOnUiThread {
-                    toast("모델을 가져왔습니다 — 다른 지니 앱과 공유됩니다")
-                    refreshSharedModel()
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    hubRow.text = "⚠ 모델 가져오기 실패: ${e.message}"
-                    toast("모델 파일을 가져오지 못했습니다")
-                }
-            } finally {
-                sharedModelBusy = false
-                runOnUiThread { setModelButtonsEnabled(true) }
-            }
-        }
-    }
-
-    private fun setModelButtonsEnabled(enabled: Boolean) {
-        modelDownloadButton.isEnabled = enabled
-        modelImportButton.isEnabled = enabled
-    }
-
     // ------------------------------------------------------------- update
 
     private fun checkForUpdate() {
         if (updateBusy) return
+        if (!internetAllowed) {
+            pendingUpdate = null
+            updateButton.text = "업데이트 확인"
+            updateState.text =
+                "외부 인터넷 연결이 꺼져 있어 업데이트를 확인하지 않았습니다. 위의 '외부 인터넷 연결 허용'을 켜면 확인합니다."
+            return
+        }
         updateBusy = true
         updateButton.isEnabled = false
         updateButton.text = "확인 중…"
         updateState.text = "GitHub 릴리스에서 최신 버전을 확인하는 중…"
         uiScope.launch {
-            val result = UpdateChecker.check(BuildConfig.VERSION_NAME)
+            val result = UpdateChecker.check(BuildConfig.VERSION_NAME, internetAllowed)
             runOnUiThread {
                 updateBusy = false
                 updateButton.isEnabled = true
@@ -589,6 +430,12 @@ class MainActivity : AppCompatActivity() {
                         updateState.text = "⚠ ${result.message}"
                     }
 
+                    is UpdateChecker.Result.Blocked -> {
+                        pendingUpdate = null
+                        updateButton.text = "업데이트 확인"
+                        updateState.text = result.message
+                    }
+
                     is UpdateChecker.Result.Available -> {
                         pendingUpdate = result.release
                         updateButton.text = "v${result.release.version} 업데이트 설치"
@@ -603,10 +450,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun installUpdate(release: UpdateChecker.Release) {
-        // 이미 받아 둔 APK 가 있으면 내려받지 않고 바로 설치 화면을 엽니다.
+        // 이미 받아 둔 APK 가 있으면 인터넷 없이도 바로 설치 화면을 엽니다.
         val cached = UpdateDownloader.cachedApk(this, release)
         if (cached != null) {
             launchInstaller(cached)
+            return
+        }
+        if (!internetAllowed) {
+            updateState.text =
+                "외부 인터넷 연결이 꺼져 있어 새 버전을 내려받지 않았습니다. 위의 '외부 인터넷 연결 허용'을 켠 뒤 다시 눌러 주세요."
+            updateButton.text = "다시 시도"
             return
         }
         if (!UpdateChecker.canInstall(this)) {
@@ -702,6 +555,15 @@ class MainActivity : AppCompatActivity() {
     private fun autoCheckForUpdate() {
         if (autoCheckedUpdate) return
         autoCheckedUpdate = true
+        // v1.5.0: 인터넷을 꺼 두었으면 조용한 확인도 하지 않습니다.
+        if (!internetAllowed) {
+            if (UpdateStatus.phase == UpdateStatus.Phase.IDLE && pendingUpdate == null) {
+                updateButton.text = "업데이트 확인"
+                updateState.text =
+                    "외부 인터넷 연결이 꺼져 있어 자동 업데이트 확인을 하지 않습니다. 위의 '외부 인터넷 연결 허용'을 켜면 시작합니다."
+            }
+            return
+        }
         when (UpdateStatus.phase) {
             UpdateStatus.Phase.DOWNLOADING -> {
                 onUpdateStatusChanged(autoInstall = false)
@@ -717,8 +579,13 @@ class MainActivity : AppCompatActivity() {
             else -> Unit
         }
         uiScope.launch {
-            val result = UpdateChecker.check(BuildConfig.VERSION_NAME)
+            val result = UpdateChecker.check(BuildConfig.VERSION_NAME, internetAllowed)
             runOnUiThread {
+                if (result is UpdateChecker.Result.Blocked) {
+                    updateButton.text = "업데이트 확인"
+                    updateState.text = result.message
+                    return@runOnUiThread
+                }
                 if (result !is UpdateChecker.Result.Available) return@runOnUiThread
                 val release = result.release
                 if (!UpdateChecker.isNewer(release.version, BuildConfig.VERSION_NAME)) return@runOnUiThread
@@ -842,8 +709,8 @@ class MainActivity : AppCompatActivity() {
         UpdateStatus.restore(this)
         onUpdateStatusChanged(autoInstall = false)
         refreshPermissionRows()
+        refreshInternetUi()
         refreshEngineUi()
-        refreshSharedModel()
         if (waitingForInstallPermission) {
             waitingForInstallPermission = false
             val readyPath = pendingReadyApkPath
@@ -868,6 +735,13 @@ class MainActivity : AppCompatActivity() {
             waitingForOverlayPermission = true
             toast("'다른 앱 위에 표시' 권한을 켜 주세요")
             openOverlaySettings()
+            return
+        }
+        if (currentMode == Prefs.Mode.GEMINI && !internetAllowed) {
+            statusText.text =
+                "제미나이 라이브 API는 외부 인터넷 연결이 필요합니다. 위의 '외부 인터넷 연결 허용'을 켜거나, " +
+                    "인터넷 없이 쓰려면 엔진을 '1. 기본(내장 SenseVoice)'으로 바꿔 주세요."
+            toast("외부 인터넷 연결이 꺼져 있습니다")
             return
         }
         if (currentMode.isAi && Prefs.apiKey(this, currentMode).length < 12) {

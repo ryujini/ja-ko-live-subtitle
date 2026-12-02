@@ -43,6 +43,13 @@ class UpdateService : Service() {
             return START_NOT_STICKY
         }
 
+        // v1.5.0: '외부 인터넷 연결 허용'이 꺼져 있으면 포그라운드로 올라가지 않고 바로 끝냅니다.
+        if (!Prefs.internetAllowed(this)) {
+            UpdateStatus.failed("외부 인터넷 연결이 꺼져 있어 내려받지 않았습니다")
+            stopEverything()
+            return START_NOT_STICKY
+        }
+
         val url = intent?.getStringExtra(EXTRA_URL).orEmpty()
         val version = intent?.getStringExtra(EXTRA_VERSION).orEmpty()
         val name = intent?.getStringExtra(EXTRA_NAME).orEmpty()
@@ -98,7 +105,8 @@ class UpdateService : Service() {
         val result = UpdateDownloader.fetch(
             applicationContext,
             release,
-            isCancelled = { cancelled }
+            // 설정에서 인터넷을 끄면 진행 중인 내려받기도 다음 블록에서 곧바로 멈춥니다.
+            isCancelled = { cancelled || !Prefs.internetAllowed(this) }
         ) { percent ->
             val shown = if (percent < 0) -2L else percent.toLong()
             if (shown != lastShown) {

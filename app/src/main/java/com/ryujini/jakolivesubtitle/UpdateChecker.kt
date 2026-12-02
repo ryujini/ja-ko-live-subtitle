@@ -54,6 +54,12 @@ object UpdateChecker {
 
         /** The check itself failed; the message is ready to show. */
         data class Failed(val message: String) : Result()
+
+        /**
+         * v1.5.0: 설정의 '외부 인터넷 연결 허용'이 꺼져 있어 GitHub 에 묻지도 않았습니다.
+         * 통신을 한 번도 열지 않았다는 점이 [Failed] 와 다릅니다.
+         */
+        data class Blocked(val message: String) : Result()
     }
 
     // ------------------------------------------------------------------ pure helpers
@@ -114,8 +120,18 @@ object UpdateChecker {
 
     // ------------------------------------------------------------------ network
 
-    /** Asks GitHub for the latest release and compares it with [currentVersion]. */
-    fun check(currentVersion: String): Result {
+    /** 인터넷을 꺼 둔 상태에서 그대로 보여 주는 안내. */
+    const val BLOCKED_MESSAGE =
+        "외부 인터넷 연결이 꺼져 있어 업데이트를 확인하지 않았습니다 — 설정의 '외부 인터넷 연결 허용'을 켜면 확인합니다."
+
+    /**
+     * Asks GitHub for the latest release and compares it with [currentVersion].
+     *
+     * [internetAllowed] comes from the user's '외부 인터넷 연결 허용' switch; when it is false
+     * no request is made at all and [Result.Blocked] says why.
+     */
+    fun check(currentVersion: String, internetAllowed: Boolean = true): Result {
+        if (!internetAllowed) return Result.Blocked(BLOCKED_MESSAGE)
         val body = try {
             httpGet(API_LATEST)
         } catch (e: Exception) {
