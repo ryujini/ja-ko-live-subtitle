@@ -20,16 +20,28 @@ android {
         applicationId = "com.ryujini.jakolivesubtitle"
         minSdk = 29
         targetSdk = 34
-        versionCode = 10
-        versionName = "1.4.0"
+        versionCode = 11
+        versionName = "1.5.0"
 
         // v1.3.0: Gemini 실시간 자막이 쓰는 Google Gemini 키.
         // 저장소가 공개라 소스에 적지 않고, CI(GitHub Actions)의 secret 을 환경변수로 받아 심습니다.
         // 사용자가 앱의 '고급 설정'에 자기 키를 넣으면 그 키가 우선하고, 비어 있으면 이 내장 키를 씁니다.
+        //
+        // v1.5.0: 빌드 로그에 키가 들어갔는지만(값이 아니라 길이) 남깁니다. 예전 릴리스 APK 에
+        // 내장 키가 비어 있었던 이유를 빌드 로그만 보고 알 수 있게 하기 위해서입니다.
+        val geminiApiKey = (System.getenv("GEMINI_API_KEY") ?: "").trim()
+        if (geminiApiKey.isBlank()) {
+            logger.warn(
+                "GEMINI_API_KEY 가 비어 있습니다 — 내장 키 없이 빌드합니다. " +
+                    "저장소 Settings > Secrets 의 GEMINI_API_KEY 값을 채운 뒤 다시 빌드하세요."
+            )
+        } else {
+            logger.lifecycle("GEMINI_API_KEY 내장: ${geminiApiKey.length}자")
+        }
         buildConfigField(
             "String",
             "GEMINI_API_KEY",
-            "\"" + (System.getenv("GEMINI_API_KEY") ?: "") + "\""
+            "\"" + geminiApiKey + "\""
         )
 
         // Phones only: keeps the bundled sherpa-onnx native libraries from bloating the APK.
